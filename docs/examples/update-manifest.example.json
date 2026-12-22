@@ -1,0 +1,8 @@
+{
+  "schema": "tuneunseal.update.v1",
+  "version": "0.2.0",
+  "notes": "示例更新说明：修复若干问题并改进性能。",
+  "url": "https://updates.tuneunseal.app/downloads/TuneUnseal-0.2.0-Setup.exe",
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "size": 12345678
+}

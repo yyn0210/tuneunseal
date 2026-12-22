@@ -1,0 +1,4 @@
+# Keep repository hooks runnable after checkout on all platforms.
+.githooks/* text eol=lf
+*.mjs text eol=lf
+*.sh text eol=lf

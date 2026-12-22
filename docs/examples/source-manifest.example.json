@@ -1,0 +1,29 @@
+{
+  "schema": "tuneunseal.source.v1",
+  "id": "demo-source",
+  "name": "示例音源",
+  "homepage": "https://example.com",
+  "headers": {
+    "X-Example": "tuneunseal"
+  },
+  "search": {
+    "url": "https://example.com/api/search?q={query}&page={page}&limit={limit}",
+    "headers": {}
+  },
+  "stream": {
+    "url": "https://example.com/api/stream/{id}",
+    "headers": {}
+  },
+  "response": {
+    "tracks_path": "data.songs",
+    "field_map": {
+      "id": "id",
+      "title": "title",
+      "artist": "artist",
+      "album": "album",
+      "duration_ms": "duration_ms",
+      "cover_url": "cover_url",
+      "stream_url": "stream_url"
+    }
+  }
+}

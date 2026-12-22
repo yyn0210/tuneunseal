@@ -1,0 +1,13 @@
+[package]
+name = "tuneunseal-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tuneunseal-core = { path = "../tuneunseal-core" }
+rodio.workspace = true
+rustfft.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

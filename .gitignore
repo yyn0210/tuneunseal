@@ -1,0 +1,36 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Local workflow, agent and editor state
+/.agents/
+/.claude/
+/.codex/
+/.comet/
+/.cursor/
+/.dsh/
+/.gemini/
+/.idea/
+/.opencode/
+/.vscode/
+/.workbuddy/
+/.zcode/
+/.githooks/
+/tools/git-sync/
+/AGENTS.md
+/docs/comet/
+*.swp
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+Desktop.ini
