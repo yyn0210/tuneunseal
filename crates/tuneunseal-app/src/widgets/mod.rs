@@ -1,9 +1,11 @@
 //! Custom GPUI widgets and small visual helpers.
 
+pub mod text_area;
 pub mod text_input;
 
 use gpui::{div, prelude::*, px, Rgba, SharedString, Svg};
 
+pub use text_area::TextArea;
 pub use text_input::TextInput;
 
 /// Render an embedded SVG icon tinted with `color`.

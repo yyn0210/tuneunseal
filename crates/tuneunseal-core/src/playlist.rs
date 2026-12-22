@@ -56,6 +56,70 @@ pub fn delete_playlist(playlists: &mut Vec<Playlist>, id: &str) -> bool {
     playlists.len() != before
 }
 
+/// Rename a playlist in place using the same validation rules as creation.
+pub fn rename_playlist(
+    playlists: &mut [Playlist],
+    playlist_id: &str,
+    new_name: &str,
+) -> Result<Playlist, CoreError> {
+    if !playlists.iter().any(|p| p.id == playlist_id) {
+        return Err(CoreError::NotFound(format!("歌单不存在：{playlist_id}")));
+    }
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput("歌单名称不能为空".into()));
+    }
+    if trimmed.chars().count() > MAX_PLAYLIST_NAME_CHARS {
+        return Err(CoreError::InvalidInput(format!(
+            "歌单名称不能超过 {MAX_PLAYLIST_NAME_CHARS} 个字符"
+        )));
+    }
+    let lower = trimmed.to_lowercase();
+    if playlists
+        .iter()
+        .any(|p| p.id != playlist_id && p.name.trim().to_lowercase() == lower)
+    {
+        return Err(CoreError::InvalidInput("已存在同名歌单".into()));
+    }
+    let playlist = playlists
+        .iter_mut()
+        .find(|p| p.id == playlist_id)
+        .expect("playlist existence checked above");
+    playlist.name = trimmed.to_string();
+    Ok(playlist.clone())
+}
+
+/// Return `base` if unused, otherwise append ` (2)`, ` (3)`... while keeping
+/// the result within [`MAX_PLAYLIST_NAME_CHARS`] characters.
+pub fn unique_playlist_name(playlists: &[Playlist], base: &str) -> String {
+    let base: String = base.trim().chars().take(MAX_PLAYLIST_NAME_CHARS).collect();
+    let base = if base.is_empty() {
+        "导入的歌单".to_string()
+    } else {
+        base
+    };
+    let taken = |name: &str| {
+        let lower = name.to_lowercase();
+        playlists
+            .iter()
+            .any(|p| p.name.trim().to_lowercase() == lower)
+    };
+    if !taken(&base) {
+        return base;
+    }
+    let mut serial = 2u32;
+    loop {
+        let suffix = format!(" ({serial})");
+        let keep = MAX_PLAYLIST_NAME_CHARS.saturating_sub(suffix.chars().count());
+        let stem: String = base.chars().take(keep).collect();
+        let candidate = format!("{stem}{suffix}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        serial += 1;
+    }
+}
+
 /// Add a track to a playlist. Returns Ok(false) if it was already present.
 pub fn add_track_to_playlist(
     playlists: &mut [Playlist],
@@ -207,5 +271,36 @@ mod tests {
         assert_eq!(search_tracks(&tracks, "night").len(), 1);
         assert_eq!(search_tracks(&tracks, "Moon").len(), 1);
         assert!(search_tracks(&tracks, "  ").is_empty());
+    }
+
+    #[test]
+    fn rename_validates_and_preserves_order_and_tracks() {
+        let mut playlists = Vec::new();
+        let a = create_playlist_at(&mut playlists, "歌单一", 1).unwrap();
+        let _b = create_playlist_at(&mut playlists, "歌单二", 2).unwrap();
+        add_track_to_playlist(&mut playlists, &a.id, "t1").unwrap();
+        assert!(rename_playlist(&mut playlists, &a.id, "   ").is_err());
+        assert!(rename_playlist(&mut playlists, &a.id, &"a".repeat(61)).is_err());
+        assert!(rename_playlist(&mut playlists, &a.id, "歌单二").is_err());
+        assert!(rename_playlist(&mut playlists, "pl-99", "新名字").is_err());
+        let renamed = rename_playlist(&mut playlists, &a.id, "  新歌单  ").unwrap();
+        assert_eq!(renamed.name, "新歌单");
+        assert_eq!(renamed.id, a.id);
+        assert_eq!(renamed.created_at_ms, 1);
+        assert_eq!(playlists[0].track_ids, vec!["t1"]);
+        assert_eq!(playlists[1].name, "歌单二");
+    }
+
+    #[test]
+    fn unique_playlist_name_appends_serial_and_caps_length() {
+        let mut playlists = Vec::new();
+        create_playlist_at(&mut playlists, "导入的歌单", 1).unwrap();
+        create_playlist_at(&mut playlists, "导入的歌单 (2)", 2).unwrap();
+        assert_eq!(unique_playlist_name(&playlists, "导入的歌单"), "导入的歌单 (3)");
+        let long = "长".repeat(60);
+        create_playlist_at(&mut playlists, &long, 3).unwrap();
+        let next = unique_playlist_name(&playlists, &long);
+        assert!(next.chars().count() <= MAX_PLAYLIST_NAME_CHARS);
+        assert!(next.ends_with(" (2)"));
     }
 }

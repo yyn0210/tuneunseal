@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tuneunseal_core::model::{DspSettings, PlayMode, QueueItem};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tuneunseal_core::model::{
+    sanitize_playback_speed, DspSettings, PlayMode, QueueItem,
+};
 use tuneunseal_core::queue::PlayQueue;
 
 /// How often the worker wakes up to advance position and detect track end.
@@ -35,6 +37,17 @@ fn clamp_volume(volume: f32) -> f32 {
     }
 }
 
+/// Convert a media-time seek target to the coordinate expected by Rodio
+/// `Player::try_seek`, which places `TrackPosition` above `Speed` and
+/// therefore expects a speed-scaled output coordinate.
+pub fn player_seek_from_media_position(position: Duration, speed: f32) -> Duration {
+    if speed.is_finite() && speed > 0.0 {
+        Duration::from_secs_f64(position.as_secs_f64() / speed as f64)
+    } else {
+        position
+    }
+}
+
 /// Public state snapshot consumed by the playback bar, queue drawer and tests.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineSnapshot {
@@ -47,6 +60,9 @@ pub struct EngineSnapshot {
     pub volume: f32,
     pub muted: bool,
     pub mode: PlayMode,
+    pub speed: f32,
+    pub sleep_remaining_ms: Option<u64>,
+    pub sleep_after_current: bool,
     pub dsp: DspSettings,
     pub last_error: Option<String>,
 }
@@ -69,6 +85,8 @@ pub trait AudioOutput {
     fn seek(&mut self, position: Duration) -> Result<(), String>;
     /// Applies the effective output volume (already muted/limited by the core).
     fn set_volume(&mut self, volume: f32);
+    /// Applies the playback speed factor.
+    fn set_speed(&mut self, _speed: f32) {}
     /// Publishes DSP settings without reloading the stream.
     fn update_dsp(&mut self, dsp: &DspSettings);
     /// Current playback position.
@@ -112,6 +130,10 @@ pub struct EngineCore {
     duration: Duration,
     volume: f32,
     muted: bool,
+    speed: f32,
+    sleep_deadline: Option<Instant>,
+    sleep_remaining: Option<Duration>,
+    sleep_after_current: bool,
     dsp: DspSettings,
     last_error: Option<String>,
 }
@@ -150,6 +172,10 @@ impl EngineCore {
             duration: Duration::ZERO,
             volume,
             muted,
+            speed: 1.0,
+            sleep_deadline: None,
+            sleep_remaining: None,
+            sleep_after_current: false,
             dsp,
             last_error: None,
         }
@@ -182,6 +208,11 @@ impl EngineCore {
             volume: self.volume,
             muted: self.muted,
             mode: self.queue.mode(),
+            speed: self.speed,
+            sleep_remaining_ms: self
+                .sleep_remaining
+                .map(|remaining| remaining.as_millis().min(u64::MAX as u128) as u64),
+            sleep_after_current: self.sleep_after_current,
             dsp: self.dsp.clone(),
             last_error: self.last_error.clone(),
         }
@@ -274,14 +305,145 @@ impl EngineCore {
     /// Replaces the queue and starts playing at `start`.
     pub fn play_queue(&mut self, items: Vec<QueueItem>, start: usize) {
         self.queue.replace(items, start);
+        self.sleep_after_current = false;
         self.last_error = None;
         if self.queue.current().is_none() {
-            let _ = self.output.stop();
+            let result = self.output.stop();
             self.set_stopped_state();
             self.duration = Duration::ZERO;
+            if let Err(error) = result {
+                self.last_error = Some(format!("停止播放失败：{}", error));
+            }
             return;
         }
         self.load_and_play(Duration::ZERO);
+    }
+
+    /// Restores a saved queue and position without starting playback.
+    pub fn restore_queue(&mut self, items: Vec<QueueItem>, start: usize, position: Duration) {
+        self.queue.replace(items, start);
+        let result = self.output.stop();
+        self.set_stopped_state();
+        self.sleep_after_current = false;
+        self.last_error = None;
+        if let Some(item) = self.queue.current() {
+            self.duration = Duration::from_millis(item.duration_ms);
+            let duration = self.duration;
+            self.position = if duration.is_zero() {
+                position
+            } else {
+                position.min(duration)
+            };
+        } else {
+            self.duration = Duration::ZERO;
+            self.position = Duration::ZERO;
+        }
+        if let Err(error) = result {
+            self.last_error = Some(format!("停止播放失败：{}", error));
+        }
+    }
+
+    /// Inserts a new item right after the current item ("play next").
+    pub fn play_next(&mut self, item: QueueItem) {
+        let had_current = self.queue.current().is_some();
+        self.queue.insert_next(item.clone());
+        if !had_current {
+            // Empty queue: the item becomes the stopped current item.
+            let _ = self.output.stop();
+            self.set_stopped_state();
+            self.duration = Duration::from_millis(item.duration_ms);
+            self.last_error = None;
+        }
+    }
+
+    /// Removes one queue item. Removing the current item stops playback and
+    /// selects the successor (or previous item) as the paused current item.
+    pub fn remove_from_queue(&mut self, index: usize) {
+        if index >= self.queue.len() {
+            return;
+        }
+        let was_current = self.queue.current_index() == Some(index);
+        let _ = self.queue.remove_at(index);
+        if was_current {
+            let result = self.output.stop();
+            self.set_stopped_state();
+            self.sleep_after_current = false;
+            self.last_error = None;
+            self.duration = self
+                .queue
+                .current()
+                .map(|item| Duration::from_millis(item.duration_ms))
+                .unwrap_or(Duration::ZERO);
+            if let Err(error) = result {
+                self.last_error = Some(format!("停止播放失败：{}", error));
+            }
+        }
+    }
+
+    /// Removes all queue items, stops playback and clears every sleep timer.
+    pub fn clear_queue(&mut self) {
+        let result = self.output.stop();
+        self.queue.clear();
+        self.set_stopped_state();
+        self.duration = Duration::ZERO;
+        self.sleep_deadline = None;
+        self.sleep_remaining = None;
+        self.sleep_after_current = false;
+        self.last_error = None;
+        if let Err(error) = result {
+            self.last_error = Some(format!("停止播放失败：{}", error));
+        }
+    }
+
+    /// Refresh display metadata for matching queue items (tag edits).
+    pub fn update_track_metadata(
+        &mut self,
+        id: &str,
+        title: &str,
+        artist: &str,
+        album: &str,
+    ) -> bool {
+        self.queue.update_metadata(id, title, artist, album)
+    }
+
+    /// Changes the playback speed without reloading or resetting the stream.
+    pub fn set_speed(&mut self, speed: f32) {
+        let speed = sanitize_playback_speed(speed);
+        self.speed = speed;
+        self.output.set_speed(speed);
+    }
+
+    /// Starts (or replaces) a wall-clock sleep countdown.
+    pub fn set_sleep_countdown(&mut self, duration: Duration) {
+        self.set_sleep_countdown_at(duration, Instant::now());
+    }
+
+    /// Deterministic variant of [`EngineCore::set_sleep_countdown`].
+    pub fn set_sleep_countdown_at(&mut self, duration: Duration, now: Instant) {
+        if duration.is_zero() {
+            self.sleep_deadline = None;
+            self.sleep_remaining = None;
+            return;
+        }
+        self.sleep_deadline = Some(now + duration);
+        self.sleep_remaining = Some(duration);
+        self.sleep_after_current = false;
+    }
+
+    /// Arm or disarm the "stop after the current track ends" sleep option.
+    pub fn set_sleep_after_current(&mut self, enabled: bool) {
+        if enabled {
+            self.sleep_deadline = None;
+            self.sleep_remaining = None;
+        }
+        self.sleep_after_current = enabled;
+    }
+
+    /// Cancel both countdown and after-current sleep options.
+    pub fn clear_sleep_timer(&mut self) {
+        self.sleep_deadline = None;
+        self.sleep_remaining = None;
+        self.sleep_after_current = false;
     }
 
     /// Toggles between playing and paused.  With a stopped but current queue
@@ -324,6 +486,7 @@ impl EngineCore {
             return;
         }
         if self.queue.next_manual().is_some() {
+            self.sleep_after_current = false;
             self.load_and_play(Duration::ZERO);
         }
     }
@@ -334,6 +497,7 @@ impl EngineCore {
             return;
         }
         if self.queue.previous_manual().is_some() {
+            self.sleep_after_current = false;
             self.load_and_play(Duration::ZERO);
         }
     }
@@ -393,13 +557,44 @@ impl EngineCore {
 
     /// Advances the state machine: syncs position and handles natural endings.
     pub fn tick(&mut self) {
+        self.tick_at(Instant::now());
+    }
+
+    /// Advances the state machine using an explicit wall-clock instant.
+    pub fn tick_at(&mut self, now: Instant) {
+        if let Some(deadline) = self.sleep_deadline {
+            if now >= deadline {
+                self.sleep_deadline = None;
+                self.sleep_remaining = None;
+                if self.is_playing {
+                    match self.output.pause() {
+                        Ok(()) => {
+                            self.is_playing = false;
+                            self.position = self.clamp_position(self.output.position());
+                        }
+                        Err(error) => {
+                            self.last_error = Some(format!("暂停播放失败：{}", error));
+                        }
+                    }
+                }
+            } else {
+                self.sleep_remaining = Some(deadline.saturating_duration_since(now));
+            }
+        }
         if self.queue.current().is_none() || !self.loaded || !self.is_playing {
             // A paused position is frozen at the value captured by the pause
             // command; the device may still settle by a few buffered samples.
             return;
         }
         if self.output.is_finished() {
-            if self.queue.next_for_end().is_some() {
+            if self.sleep_after_current {
+                self.sleep_after_current = false;
+                let result = self.output.stop();
+                self.set_stopped_state();
+                if let Err(error) = result {
+                    self.last_error = Some(format!("停止播放失败：{}", error));
+                }
+            } else if self.queue.next_for_end().is_some() {
                 self.load_and_play(Duration::ZERO);
             } else {
                 let result = self.output.stop();
@@ -430,6 +625,7 @@ struct FakeState {
     position: Duration,
     duration: Duration,
     volume: f32,
+    speed: f32,
     dsp: DspSettings,
     finished: bool,
     spectrum: [f32; 32],
@@ -457,6 +653,7 @@ impl FakeOutput {
                 position: Duration::ZERO,
                 duration: Duration::ZERO,
                 volume: 1.0,
+                speed: 1.0,
                 dsp: DspSettings::default(),
                 finished: false,
                 spectrum: [0.0; 32],
@@ -558,6 +755,10 @@ impl FakeOutput {
         lock(&self.state).volume
     }
 
+    pub fn speed(&self) -> f32 {
+        lock(&self.state).speed
+    }
+
     pub fn dsp(&self) -> DspSettings {
         lock(&self.state).dsp.clone()
     }
@@ -644,6 +845,10 @@ impl AudioOutput for FakeOutput {
         self.update(|state| state.volume = volume);
     }
 
+    fn set_speed(&mut self, speed: f32) {
+        self.update(|state| state.speed = speed);
+    }
+
     fn update_dsp(&mut self, dsp: &DspSettings) {
         self.update(|state| state.dsp = dsp.clone());
     }
@@ -670,6 +875,7 @@ impl AudioOutput for FakeOutput {
 pub struct RodioOutput {
     shared_dsp: Arc<SharedDsp>,
     volume: f32,
+    speed: f32,
     active: Option<ActiveRodio>,
 }
 
@@ -688,6 +894,7 @@ impl RodioOutput {
         Self {
             shared_dsp: Arc::new(SharedDsp::new(dsp)),
             volume: 1.0,
+            speed: 1.0,
             active: None,
         }
     }
@@ -704,6 +911,7 @@ impl RodioOutput {
             sink.log_on_drop(false);
             let player = Player::connect_new(sink.mixer());
             player.set_volume(self.volume);
+            player.set_speed(self.speed);
             self.active = Some(ActiveRodio {
                 player,
                 _sink: sink,
@@ -723,6 +931,7 @@ impl AudioOutput for RodioOutput {
         let duration = decoder.total_duration().unwrap_or(Duration::ZERO);
         let shared = Arc::clone(&self.shared_dsp);
         let volume = self.volume;
+        let speed = self.speed;
 
         let active = self.ensure_active()?;
         active.player.clear();
@@ -730,9 +939,11 @@ impl AudioOutput for RodioOutput {
         let source = DspSource::new(decoder, shared, Arc::clone(&tap));
         active.player.append(source);
         active.player.set_volume(volume);
+        active.player.set_speed(speed);
         active.tap = tap;
         active.duration = duration;
         active.sample_rate = sample_rate;
+        self.shared_dsp.reset_media_clock(Duration::ZERO, sample_rate);
         Ok(())
     }
 
@@ -757,6 +968,7 @@ impl AudioOutput for RodioOutput {
             active.player.clear();
             active.tap = Arc::new(Mutex::new(SpectrumTap::new()));
         }
+        self.shared_dsp.reset_media_position(Duration::ZERO);
         Ok(())
     }
 
@@ -770,10 +982,13 @@ impl AudioOutput for RodioOutput {
         } else {
             position.min(active.duration)
         };
+        let player_target = player_seek_from_media_position(target, self.speed);
         active
             .player
-            .try_seek(target)
-            .map_err(|error| format!("跳转失败：{}", error))
+            .try_seek(player_target)
+            .map_err(|error| format!("跳转失败：{}", error))?;
+        self.shared_dsp.reset_media_position(target);
+        Ok(())
     }
 
     fn set_volume(&mut self, volume: f32) {
@@ -783,15 +998,22 @@ impl AudioOutput for RodioOutput {
         }
     }
 
+    fn set_speed(&mut self, speed: f32) {
+        self.speed = sanitize_playback_speed(speed);
+        if let Some(active) = self.active.as_mut() {
+            active.player.set_speed(self.speed);
+        }
+    }
+
     fn update_dsp(&mut self, dsp: &DspSettings) {
         self.shared_dsp.set(dsp.clone());
     }
 
     fn position(&self) -> Duration {
-        self.active
-            .as_ref()
-            .map(|active| active.player.get_pos())
-            .unwrap_or(Duration::ZERO)
+        if self.active.is_none() {
+            return Duration::ZERO;
+        }
+        self.shared_dsp.media_position()
     }
 
     fn duration(&self) -> Duration {
@@ -826,12 +1048,26 @@ impl AudioOutput for RodioOutput {
 
 enum Command {
     PlayQueue { items: Vec<QueueItem>, start: usize },
+    RestoreQueue { items: Vec<QueueItem>, start: usize, position: Duration },
     TogglePause,
     Next,
     Previous,
     Seek(Duration),
     SetVolume(f32),
     SetMuted(bool),
+    SetSpeed(f32),
+    SetSleepCountdown(Duration),
+    SetSleepAfterCurrent(bool),
+    ClearSleepTimer,
+    PlayNext(QueueItem),
+    RemoveFromQueue(usize),
+    ClearQueue,
+    UpdateTrackMetadata {
+        id: String,
+        title: String,
+        artist: String,
+        album: String,
+    },
     Stop,
     SetMode(PlayMode),
     SetDsp(DspSettings),
@@ -873,12 +1109,32 @@ fn publish(
 fn apply_command(core: &mut EngineCore, command: Command) -> bool {
     match command {
         Command::PlayQueue { items, start } => core.play_queue(items, start),
+        Command::RestoreQueue {
+            items,
+            start,
+            position,
+        } => core.restore_queue(items, start, position),
         Command::TogglePause => core.toggle_pause(),
         Command::Next => core.next(),
         Command::Previous => core.previous(),
         Command::Seek(position) => core.seek(position),
         Command::SetVolume(volume) => core.set_volume(volume),
         Command::SetMuted(muted) => core.set_muted(muted),
+        Command::SetSpeed(speed) => core.set_speed(speed),
+        Command::SetSleepCountdown(duration) => core.set_sleep_countdown(duration),
+        Command::SetSleepAfterCurrent(enabled) => core.set_sleep_after_current(enabled),
+        Command::ClearSleepTimer => core.clear_sleep_timer(),
+        Command::PlayNext(item) => core.play_next(item),
+        Command::RemoveFromQueue(index) => core.remove_from_queue(index),
+        Command::ClearQueue => core.clear_queue(),
+        Command::UpdateTrackMetadata {
+            id,
+            title,
+            artist,
+            album,
+        } => {
+            core.update_track_metadata(&id, &title, &artist, &album);
+        }
         Command::Stop => core.stop(),
         Command::SetMode(mode) => core.set_mode(mode),
         Command::SetDsp(dsp) => core.set_dsp(dsp),
@@ -894,6 +1150,7 @@ struct WorkerInit {
     muted: bool,
     mode: PlayMode,
     dsp: DspSettings,
+    speed: f32,
     seed: u64,
 }
 
@@ -905,10 +1162,12 @@ fn worker_loop(receiver: Receiver<Command>, init: WorkerInit) {
         muted,
         mode,
         dsp,
+        speed,
         seed,
     } = init;
     let output = RodioOutput::new(dsp.clone());
     let mut core = EngineCore::with_seed(Box::new(output), volume, muted, mode, dsp, seed);
+    core.set_speed(speed);
     publish(&core, &snapshot, &spectrum);
 
     loop {
@@ -939,8 +1198,20 @@ impl Engine {
     /// Device, decoder and file errors are reported through `last_error`; they
     /// never panic, and later playback commands retry loading the backend.
     pub fn spawn(volume: f32, muted: bool, mode: PlayMode, dsp: DspSettings) -> Self {
+        Self::spawn_with_speed(volume, muted, mode, dsp, 1.0)
+    }
+
+    /// Like [`Engine::spawn`] with an initial playback speed.
+    pub fn spawn_with_speed(
+        volume: f32,
+        muted: bool,
+        mode: PlayMode,
+        dsp: DspSettings,
+        speed: f32,
+    ) -> Self {
         let volume = clamp_volume(volume);
         let dsp = dsp.sanitized();
+        let speed = sanitize_playback_speed(speed);
         let initial_snapshot = EngineSnapshot {
             current: None,
             queue_index: None,
@@ -951,6 +1222,9 @@ impl Engine {
             volume,
             muted,
             mode,
+            speed,
+            sleep_remaining_ms: None,
+            sleep_after_current: false,
             dsp: dsp.clone(),
             last_error: None,
         };
@@ -968,6 +1242,7 @@ impl Engine {
             muted,
             mode,
             dsp,
+            speed,
             seed,
         };
         let spawned = thread::Builder::new()
@@ -1006,6 +1281,35 @@ impl Engine {
         self.send(Command::PlayQueue { items, start });
     }
 
+    pub fn restore_queue(&self, items: Vec<QueueItem>, start: usize, position: Duration) {
+        self.send(Command::RestoreQueue {
+            items,
+            start,
+            position,
+        });
+    }
+
+    pub fn play_next(&self, item: QueueItem) {
+        self.send(Command::PlayNext(item));
+    }
+
+    pub fn remove_from_queue(&self, index: usize) {
+        self.send(Command::RemoveFromQueue(index));
+    }
+
+    pub fn clear_queue(&self) {
+        self.send(Command::ClearQueue);
+    }
+
+    pub fn update_track_metadata(&self, id: &str, title: &str, artist: &str, album: &str) {
+        self.send(Command::UpdateTrackMetadata {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+        });
+    }
+
     pub fn toggle_pause(&self) {
         self.send(Command::TogglePause);
     }
@@ -1028,6 +1332,22 @@ impl Engine {
 
     pub fn set_muted(&self, muted: bool) {
         self.send(Command::SetMuted(muted));
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        self.send(Command::SetSpeed(speed));
+    }
+
+    pub fn set_sleep_countdown(&self, duration: Duration) {
+        self.send(Command::SetSleepCountdown(duration));
+    }
+
+    pub fn set_sleep_after_current(&self, enabled: bool) {
+        self.send(Command::SetSleepAfterCurrent(enabled));
+    }
+
+    pub fn clear_sleep_timer(&self) {
+        self.send(Command::ClearSleepTimer);
     }
 
     pub fn stop(&self) {

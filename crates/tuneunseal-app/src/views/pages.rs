@@ -156,6 +156,8 @@ impl TuneUnsealApp {
         let track_id_add = track.id.clone();
         let track_title_add = track.title.clone();
         let track_id_export = track.id.clone();
+        let track_id_next = track.id.clone();
+        let track_id_edit = track.id.clone();
         let context_play = context.clone();
         let artist = if track.artist.is_empty() {
             "未知歌手".to_string()
@@ -268,6 +270,19 @@ impl TuneUnsealApp {
                     .gap(px(2.))
                     .child(
                         icon_button(
+                            format!("row-next-{}-{}", index, track.id),
+                            "play-next",
+                            16.,
+                            colors.muted,
+                            colors.hover,
+                            5.,
+                        )
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.play_next_track(&track_id_next, cx)
+                        })),
+                    )
+                    .child(
+                        icon_button(
                             format!("row-fav-{}-{}", index, track.id),
                             if is_fav { "heart-filled" } else { "heart" },
                             16.,
@@ -295,6 +310,19 @@ impl TuneUnsealApp {
                                 window,
                                 cx,
                             )
+                        })),
+                    )
+                    .child(
+                        icon_button(
+                            format!("row-edit-{}-{}", index, track.id),
+                            "edit",
+                            16.,
+                            colors.muted,
+                            colors.hover,
+                            5.,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_edit_tags_modal(&track_id_edit, window, cx)
                         })),
                     )
                     .when(track.encrypted, |s| {
@@ -354,7 +382,7 @@ impl TuneUnsealApp {
             .child(div().w(px(130.)).child("歌手"))
             .child(div().w(px(150.)).child("专辑"))
             .child(div().w(px(52.)).child("时长"))
-            .child(div().w(px(110.)).child("操作"))
+            .child(div().w(px(160.)).child("操作"))
     }
 
     fn track_list(
@@ -1008,6 +1036,28 @@ impl TuneUnsealApp {
                                         let context = context.clone();
                                         move |this, _, _window, cx| {
                                             this.play_context_start(context.clone(), cx)
+                                        }
+                                    })),
+                            )
+                            .child(
+                                self.button("playlist-rename", "重命名", false, &colors)
+                                    .on_click(cx.listener({
+                                        let playlist_id = playlist.id.clone();
+                                        move |this, _, window, cx| {
+                                            this.open_rename_playlist_modal(
+                                                &playlist_id,
+                                                window,
+                                                cx,
+                                            )
+                                        }
+                                    })),
+                            )
+                            .child(
+                                self.button("playlist-export", "导出 M3U", false, &colors)
+                                    .on_click(cx.listener({
+                                        let playlist_id = playlist.id.clone();
+                                        move |this, _, _window, cx| {
+                                            this.export_playlist_m3u(&playlist_id, cx)
                                         }
                                     })),
                             )

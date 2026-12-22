@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "TuneUnseal";
 pub const APP_VERSION: &str = "0.1.0";
@@ -15,6 +15,30 @@ pub const EQ_FREQUENCIES_HZ: [f32; 10] = [
 pub const EQ_BAND_COUNT: usize = 10;
 pub const EQ_GAIN_MIN_DB: f32 = -12.0;
 pub const EQ_GAIN_MAX_DB: f32 = 12.0;
+
+pub const PLAYBACK_SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+pub const DEFAULT_PLAYBACK_SPEED: f32 = 1.0;
+
+/// Normalize a playback speed to one of [`PLAYBACK_SPEEDS`], falling back to 1.0.
+pub fn sanitize_playback_speed(speed: f32) -> f32 {
+    if !speed.is_finite() {
+        return DEFAULT_PLAYBACK_SPEED;
+    }
+    PLAYBACK_SPEEDS
+        .iter()
+        .copied()
+        .find(|preset| (speed - *preset).abs() < 1e-3)
+        .unwrap_or(DEFAULT_PLAYBACK_SPEED)
+}
+
+pub fn playback_speed_label(speed: f32) -> String {
+    let speed = sanitize_playback_speed(speed);
+    if (speed.fract() * 100.0).abs() < 0.5 {
+        format!("{speed:.1}x")
+    } else {
+        format!("{speed}x")
+    }
+}
 
 /// A built-in equalizer preset definition.
 #[derive(Clone, Copy, Debug)]
@@ -235,6 +259,12 @@ pub struct Settings {
     pub auto_check_updates: bool,
     pub update_url: String,
     pub close_to_tray: bool,
+    #[serde(default = "default_playback_speed")]
+    pub playback_speed: f32,
+}
+
+fn default_playback_speed() -> f32 {
+    DEFAULT_PLAYBACK_SPEED
 }
 
 impl Default for Settings {
@@ -251,6 +281,7 @@ impl Default for Settings {
             auto_check_updates: true,
             update_url: DEFAULT_UPDATE_URL.into(),
             close_to_tray: true,
+            playback_speed: DEFAULT_PLAYBACK_SPEED,
         }
     }
 }
@@ -271,6 +302,7 @@ impl Settings {
             self.update_url = DEFAULT_UPDATE_URL.into();
         }
         self.update_url = self.update_url.trim().to_string();
+        self.playback_speed = sanitize_playback_speed(self.playback_speed);
     }
 
     pub fn dsp(&self) -> DspSettings {
@@ -288,6 +320,57 @@ impl Settings {
         self.eq_preset = dsp.eq_preset;
         self.eq_gains_db = dsp.eq_gains_db;
         self.loudness_enabled = dsp.loudness_enabled;
+    }
+}
+
+/// Persisted playback session (`session.json`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionState {
+    pub queue: Vec<QueueItem>,
+    pub current_index: Option<usize>,
+    pub position_ms: u64,
+}
+
+/// Filter a session to queue entries whose files still exist and keep the
+/// current index / saved position consistent with the filtered queue.
+pub fn sanitize_session<F: Fn(&Path) -> bool>(session: SessionState, exists: F) -> SessionState {
+    let original_index = session.current_index;
+    let mut queue = Vec::new();
+    let mut surviving_current = None;
+    for (index, item) in session.queue.into_iter().enumerate() {
+        if exists(&item.path) {
+            if Some(index) == original_index {
+                surviving_current = Some(queue.len());
+            }
+            queue.push(item);
+        }
+    }
+    if queue.is_empty() {
+        return SessionState::default();
+    }
+    if let Some(current) = surviving_current {
+        let duration = queue[current].duration_ms;
+        let position_ms = if duration > 0 {
+            session.position_ms.min(duration)
+        } else {
+            session.position_ms
+        };
+        SessionState {
+            queue,
+            current_index: Some(current),
+            position_ms,
+        }
+    } else {
+        let current_index = match original_index {
+            Some(index) => Some(index.min(queue.len() - 1)),
+            None => Some(0),
+        };
+        SessionState {
+            queue,
+            current_index,
+            position_ms: 0,
+        }
     }
 }
 
@@ -413,4 +496,66 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_speed_presets_and_labels() {
+        for preset in PLAYBACK_SPEEDS {
+            assert_eq!(sanitize_playback_speed(preset), preset);
+        }
+        assert_eq!(sanitize_playback_speed(3.0), 1.0);
+        assert_eq!(sanitize_playback_speed(f32::NAN), 1.0);
+        assert_eq!(playback_speed_label(1.0), "1.0x");
+        assert_eq!(playback_speed_label(0.75), "0.75x");
+        assert_eq!(playback_speed_label(1.5), "1.5x");
+    }
+
+    #[test]
+    fn session_sanitize_filters_missing_tracks_and_fixes_index() {
+        let item = |i: usize, duration_ms: u64| QueueItem {
+            id: format!("t{i}"),
+            title: format!("T{i}"),
+            artist: String::new(),
+            album: String::new(),
+            path: PathBuf::from(format!("C:/music/{i}.mp3")),
+            duration_ms,
+            source_label: None,
+        };
+        let session = SessionState {
+            queue: vec![item(0, 1000), item(1, 2000), item(2, 3000)],
+            current_index: Some(2),
+            position_ms: 9000,
+        };
+        // Current item survives: keep index (adjusted) and clamp position.
+        let kept = sanitize_session(session.clone(), |path| {
+            path.file_name().and_then(|n| n.to_str()) != Some("1.mp3")
+        });
+        assert_eq!(kept.queue.len(), 2);
+        assert_eq!(kept.current_index, Some(1));
+        assert_eq!(kept.queue[1].id, "t2");
+        assert_eq!(kept.position_ms, 3000);
+
+        // Current item missing: clamp index and reset position.
+        let dropped = sanitize_session(session, |path| {
+            path.file_name().and_then(|n| n.to_str()) != Some("2.mp3")
+        });
+        assert_eq!(dropped.queue.len(), 2);
+        assert_eq!(dropped.current_index, Some(1));
+        assert_eq!(dropped.queue[1].id, "t1");
+        assert_eq!(dropped.position_ms, 0);
+
+        let empty = sanitize_session(
+            SessionState {
+                queue: vec![item(0, 1000)],
+                current_index: Some(0),
+                position_ms: 100,
+            },
+            |_| false,
+        );
+        assert_eq!(empty, SessionState::default());
+    }
 }

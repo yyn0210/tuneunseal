@@ -269,10 +269,31 @@ impl TuneUnsealApp {
                     .px(px(10.))
                     .child(small_label("我的歌单", colors.muted))
                     .child(
-                        icon_button("new-playlist", "plus", 13., colors.muted, colors.hover, 3.)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_playlist_modal(window, cx)
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id("import-m3u")
+                                    .px(px(5.))
+                                    .py(px(3.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted)
+                                    .hover(move |s| s.bg(colors.hover))
+                                    .child("导入 M3U")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.import_m3u_pick(cx)
+                                    })),
+                            )
+                            .child(
+                                icon_button("new-playlist", "plus", 13., colors.muted, colors.hover, 3.)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_playlist_modal(window, cx)
+                                    })),
+                            ),
                     ),
             );
 
@@ -478,6 +499,14 @@ impl TuneUnsealApp {
                         .border_color(colors.border)
                         .child(self.playlist_name_input.clone()),
                 )
+                .when_some(self.modal_error.clone(), |s, err| {
+                    s.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(colors.error)
+                            .child(err),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -619,6 +648,375 @@ impl TuneUnsealApp {
                                     .bg(colors.accent)
                                     .text_color(colors.on_accent)
                                     .cursor_pointer()
+                                    .child("取消")
+                                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+                            ),
+                    )
+            }
+            Modal::RenamePlaylist { playlist_id: _ } => div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .w(px(400.))
+                .p(px(24.))
+                .rounded(px(12.))
+                .bg(colors.surface)
+                .border_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .text_size(px(17.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.text)
+                        .child("重命名歌单"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(40.))
+                        .px(px(12.))
+                        .rounded(px(8.))
+                        .bg(colors.elevated)
+                        .border_1()
+                        .border_color(colors.border)
+                        .child(self.playlist_name_input.clone()),
+                )
+                .when_some(self.modal_error.clone(), |s, err| {
+                    s.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(colors.error)
+                            .child(err),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("modal-rename-cancel")
+                                .px(px(16.))
+                                .py(px(8.))
+                                .rounded(px(8.))
+                                .bg(colors.elevated)
+                                .text_color(colors.text)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(colors.hover))
+                                .child("取消")
+                                .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+                        )
+                        .child(
+                            div()
+                                .id("modal-rename-save")
+                                .px(px(16.))
+                                .py(px(8.))
+                                .rounded(px(8.))
+                                .bg(colors.accent)
+                                .text_color(colors.on_accent)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(colors.accent_hover))
+                                .child("保存")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_rename_playlist(window, cx)
+                                })),
+                        ),
+                ),
+            Modal::EditTags { track_id: _ } => {
+                let field = |label: &'static str, input: gpui::Entity<crate::widgets::TextInput>| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(small_label(label, colors.muted))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .h(px(38.))
+                                .px(px(10.))
+                                .rounded(px(8.))
+                                .bg(colors.elevated)
+                                .border_1()
+                                .border_color(colors.border)
+                                .child(input),
+                        )
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .w(px(520.))
+                    .p(px(24.))
+                    .rounded(px(12.))
+                    .bg(colors.surface)
+                    .border_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(17.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.text)
+                                    .child("编辑歌曲信息"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(colors.muted)
+                                    .child("修改将写回音频文件标签；同名 .lrc 歌词文件会同步更新"),
+                            ),
+                    )
+                    .child(field("标题（必填）", self.tag_title_input.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.))
+                            .child(div().flex_1().min_w(px(0.)).child(field("歌手", self.tag_artist_input.clone())))
+                            .child(div().flex_1().min_w(px(0.)).child(field("专辑", self.tag_album_input.clone()))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(small_label("歌词", colors.muted))
+                            .child(
+                                div()
+                                    .id("tag-lyrics-box")
+                                    .h(px(180.))
+                                    .p(px(10.))
+                                    .rounded(px(8.))
+                                    .bg(colors.elevated)
+                                    .border_1()
+                                    .border_color(colors.border)
+                                    .overflow_y_scroll()
+                                    .child(self.tag_lyrics_input.clone()),
+                            ),
+                    )
+                    .when_some(self.modal_error.clone(), |s, err| {
+                        s.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(colors.error)
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("modal-tags-cancel")
+                                    .px(px(16.))
+                                    .py(px(8.))
+                                    .rounded(px(8.))
+                                    .bg(colors.elevated)
+                                    .text_color(colors.text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(colors.hover))
+                                    .child("取消")
+                                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+                            )
+                            .child(
+                                div()
+                                    .id("modal-tags-save")
+                                    .px(px(16.))
+                                    .py(px(8.))
+                                    .rounded(px(8.))
+                                    .bg(if self.tag_saving { colors.border } else { colors.accent })
+                                    .text_color(colors.on_accent)
+                                    .cursor_pointer()
+                                    .child(if self.tag_saving { "保存中…" } else { "保存" })
+                                    .on_click(cx.listener(|this, _, _window, cx| this.submit_tag_edit(cx))),
+                            ),
+                    )
+            }
+            Modal::SpeedPicker => {
+                let current = self.settings.playback_speed;
+                let mut list = div().flex().flex_col().gap(px(4.));
+                for speed in tuneunseal_core::model::PLAYBACK_SPEEDS {
+                    let active = (speed - current).abs() < 0.001;
+                    list = list.child(
+                        div()
+                            .id(format!("modal-speed-{}", tuneunseal_core::playback_speed_label(speed)))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(12.))
+                            .py(px(9.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .when(active, |s| s.bg(colors.accent_soft))
+                            .when(!active, |s| s.bg(colors.elevated).hover(move |s| s.bg(colors.hover)))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.set_playback_speed(speed, cx)
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(if active { colors.accent } else { colors.text })
+                                    .child(tuneunseal_core::playback_speed_label(speed)),
+                            )
+                            .when(active, |s| {
+                                s.child(div().text_size(px(12.)).text_color(colors.accent).child("当前"))
+                            }),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .w(px(340.))
+                    .p(px(24.))
+                    .rounded(px(12.))
+                    .bg(colors.surface)
+                    .border_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text)
+                            .child("播放速度"),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("modal-speed-cancel")
+                                    .px(px(16.))
+                                    .py(px(7.))
+                                    .rounded(px(8.))
+                                    .bg(colors.elevated)
+                                    .text_color(colors.text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(colors.hover))
+                                    .child("取消")
+                                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+                            ),
+                    )
+            }
+            Modal::SleepTimerPicker => {
+                let remaining = self.snapshot.sleep_remaining_ms;
+                let after_current = self.snapshot.sleep_after_current;
+                let status_text = if after_current {
+                    "当前状态：播完当前曲目后停止".to_string()
+                } else if let Some(remaining) = remaining {
+                    format!("当前状态：{} 后暂停", format_ms(remaining))
+                } else {
+                    "当前未启用睡眠定时".to_string()
+                };
+                let option_row = |id: &'static str, label: &'static str, active: bool| {
+                    div()
+                        .id(id)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .when(active, |s| s.bg(colors.accent_soft))
+                        .when(!active, |s| s.bg(colors.elevated).hover(move |s| s.bg(colors.hover)))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(if active { colors.accent } else { colors.text })
+                                .child(label),
+                        )
+                        .when(active, |s| {
+                            s.child(div().text_size(px(12.)).text_color(colors.accent).child("当前"))
+                        })
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .w(px(360.))
+                    .p(px(24.))
+                    .rounded(px(12.))
+                    .bg(colors.surface)
+                    .border_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(17.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.text)
+                                    .child("睡眠定时"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(colors.muted)
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        option_row("sleep-15", "15 分钟后暂停播放", false)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.set_sleep_countdown_minutes(15, cx)
+                            })),
+                    )
+                    .child(
+                        option_row("sleep-30", "30 分钟后暂停播放", false)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.set_sleep_countdown_minutes(30, cx)
+                            })),
+                    )
+                    .child(
+                        option_row("sleep-60", "60 分钟后暂停播放", false)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.set_sleep_countdown_minutes(60, cx)
+                            })),
+                    )
+                    .child(
+                        option_row(
+                            "sleep-after-current",
+                            "播完当前曲目后停止",
+                            after_current,
+                        )
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.set_sleep_after_current(cx)
+                        })),
+                    )
+                    .child(
+                        option_row("sleep-clear", "关闭定时", remaining.is_none() && !after_current)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.clear_sleep_timer(cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("modal-sleep-cancel")
+                                    .px(px(16.))
+                                    .py(px(7.))
+                                    .rounded(px(8.))
+                                    .bg(colors.elevated)
+                                    .text_color(colors.text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(colors.hover))
                                     .child("取消")
                                     .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
                             ),

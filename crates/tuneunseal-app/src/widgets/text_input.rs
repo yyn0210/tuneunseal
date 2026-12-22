@@ -48,6 +48,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", Home, None),
         KeyBinding::new("end", End, None),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
+        KeyBinding::new("enter", crate::widgets::text_area::InsertNewline, None),
+        KeyBinding::new("shift-enter", crate::widgets::text_area::InsertNewline, None),
     ]);
 }
 

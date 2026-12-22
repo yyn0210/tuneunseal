@@ -90,6 +90,89 @@ impl PlayQueue {
         }
     }
 
+    /// Insert a new item after the current item ("play next").
+    ///
+    /// When the queue is empty the item becomes the sole current item; it is
+    /// not started. Returns the inserted index.
+    pub fn insert_next(&mut self, item: QueueItem) -> usize {
+        if let Some(current) = self.current {
+            let index = (current + 1).min(self.items.len());
+            self.items.insert(index, item);
+            self.current = Some(current);
+            self.shuffle_history.clear();
+            index
+        } else {
+            let was_empty = self.items.is_empty();
+            self.items.push(item);
+            let index = self.items.len() - 1;
+            if was_empty {
+                self.current = Some(0);
+            }
+            self.shuffle_history.clear();
+            index
+        }
+    }
+
+    /// Insert a new item at an explicit index (clamped to the queue length).
+    pub fn insert_at(&mut self, index: usize, item: QueueItem) -> usize {
+        let index = index.min(self.items.len());
+        self.items.insert(index, item);
+        if let Some(current) = self.current {
+            if index <= current {
+                self.current = Some(current + 1);
+            }
+        }
+        self.shuffle_history.clear();
+        index
+    }
+
+    /// Remove the item at `index`. Returns the removed item, or `None` when
+    /// the index is out of range. When the current item is removed, the
+    /// successor becomes current, falling back to the previous item, or
+    /// `None` when the queue becomes empty.
+    pub fn remove_at(&mut self, index: usize) -> Option<QueueItem> {
+        if index >= self.items.len() {
+            return None;
+        }
+        let removed = self.items.remove(index);
+        self.shuffle_history.clear();
+        if let Some(current) = self.current {
+            if index < current {
+                self.current = Some(current - 1);
+            } else if index == current {
+                if self.items.is_empty() {
+                    self.current = None;
+                } else if index < self.items.len() {
+                    self.current = Some(index);
+                } else {
+                    self.current = Some(self.items.len() - 1);
+                }
+            }
+        }
+        Some(removed)
+    }
+
+    /// Remove every item and clear the current index.
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.current = None;
+        self.shuffle_history.clear();
+    }
+
+    /// Refresh display metadata for every queue item with the given track id.
+    pub fn update_metadata(&mut self, id: &str, title: &str, artist: &str, album: &str) -> bool {
+        let mut changed = false;
+        for item in &mut self.items {
+            if item.id == id {
+                item.title = title.to_string();
+                item.artist = artist.to_string();
+                item.album = album.to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Advance when the current track ends naturally.
     pub fn next_for_end(&mut self) -> Option<usize> {
         let cur = self.current?;
@@ -298,5 +381,55 @@ mod tests {
         q.replace(Vec::new(), 0);
         assert!(q.is_empty());
         assert_eq!(q.next_for_end(), None);
+    }
+
+    #[test]
+    fn insert_next_after_current_and_on_empty_queue() {
+        let mut q = queue(PlayMode::Sequential);
+        q.jump(1);
+        let inserted = q.insert_next(item(9));
+        assert_eq!(inserted, 2);
+        assert_eq!(q.items().len(), 4);
+        assert_eq!(q.current().unwrap().id, "t1");
+        assert_eq!(q.items().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["t0", "t1", "t9", "t2"]);
+
+        let mut empty = PlayQueue::new(PlayMode::RepeatAll, 1);
+        let index = empty.insert_next(item(5));
+        assert_eq!(index, 0);
+        assert_eq!(empty.current_index(), Some(0));
+        assert_eq!(empty.items().len(), 1);
+    }
+
+    #[test]
+    fn remove_at_adjusts_current_index() {
+        let mut q = queue(PlayMode::Sequential);
+        q.jump(1);
+        // Removing an item before current shifts the index down.
+        assert!(q.remove_at(0).is_some());
+        assert_eq!(q.current_index(), Some(0));
+        assert_eq!(q.current().unwrap().id, "t1");
+        // Removing the current item selects its successor.
+        assert!(q.remove_at(0).is_some());
+        assert_eq!(q.current_index(), Some(0));
+        assert_eq!(q.current().unwrap().id, "t2");
+        // Removing the last current item selects the previous one.
+        assert!(q.remove_at(0).is_some());
+        assert_eq!(q.current_index(), None);
+        assert!(q.is_empty());
+        assert!(q.remove_at(0).is_none());
+    }
+
+    #[test]
+    fn remove_middle_preserves_current_and_clear_resets() {
+        let mut q = queue(PlayMode::Shuffle);
+        q.jump(0);
+        let _ = q.next_manual();
+        q.jump(0);
+        assert!(q.remove_at(2).is_some());
+        assert_eq!(q.current_index(), Some(0));
+        assert_eq!(q.items().len(), 2);
+        q.clear();
+        assert!(q.is_empty());
+        assert_eq!(q.current_index(), None);
     }
 }

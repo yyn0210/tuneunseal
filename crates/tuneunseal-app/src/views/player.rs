@@ -72,19 +72,27 @@ impl TuneUnsealApp {
                     Some(t) => self.track_cover(t, 56.),
                     None => placeholder_cover(&cur.title, 56., &colors),
                 };
+                let display_title = track
+                    .as_ref()
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| cur.title.clone());
+                let display_artist = track
+                    .as_ref()
+                    .map(|t| t.artist.clone())
+                    .unwrap_or_else(|| cur.artist.clone());
                 let artist_line = match &cur.source_label {
                     Some(source) => {
-                        if cur.artist.is_empty() {
+                        if display_artist.is_empty() {
                             source.clone()
                         } else {
-                            format!("{} · {}", cur.artist, source)
+                            format!("{} · {}", display_artist, source)
                         }
                     }
                     None => {
-                        if cur.artist.is_empty() {
+                        if display_artist.is_empty() {
                             "未知歌手".to_string()
                         } else {
-                            cur.artist.clone()
+                            display_artist
                         }
                     }
                 };
@@ -108,7 +116,7 @@ impl TuneUnsealApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(colors.text)
                                     .truncate()
-                                    .child(cur.title.clone()),
+                                    .child(display_title),
                             )
                             .child(
                                 div()
@@ -337,11 +345,52 @@ impl TuneUnsealApp {
             .on_click(cx.listener(move |this, _, _window, cx| this.toggle_drawer(tab, cx)))
         };
 
+        let speed = self.settings.playback_speed;
+        let speed_label = tuneunseal_core::playback_speed_label(speed);
+        let speed_active = (speed - 1.0).abs() > 0.001;
+        let speed_button = div()
+            .id("player-speed")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(px(28.))
+            .px(px(7.))
+            .rounded(px(7.))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if speed_active { colors.accent } else { colors.text })
+            .hover(move |s| s.bg(colors.hover))
+            .child(speed_label)
+            .on_click(cx.listener(|this, _, window, cx| this.open_speed_modal(window, cx)));
+
+        let sleep_active = snapshot.sleep_remaining_ms.is_some() || snapshot.sleep_after_current;
+        let sleep_label = sleep_timer_label(snapshot.sleep_remaining_ms, snapshot.sleep_after_current);
+        let sleep_button = div()
+            .id("player-sleep")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(px(28.))
+            .px(px(7.))
+            .rounded(px(7.))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if sleep_active { colors.accent } else { colors.text })
+            .hover(move |s| s.bg(colors.hover))
+            .child(sleep_label)
+            .on_click(cx.listener(|this, _, window, cx| this.open_sleep_modal(window, cx)));
+
         let right = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(2.))
+            .child(speed_button)
+            .child(sleep_button)
             .child(
                 icon_button(
                     "player-eq",
@@ -469,6 +518,31 @@ impl TuneUnsealApp {
                 .into_any_element();
         }
         let current_index = self.snapshot.queue_index;
+        let header_row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .px(px(4.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(colors.muted)
+                    .child(format!("共 {} 首", self.queue_items.len())),
+            )
+            .child(
+                div()
+                    .id("queue-clear")
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(colors.muted)
+                    .hover(move |s| s.bg(colors.hover))
+                    .child("清空")
+                    .on_click(cx.listener(|this, _, _window, cx| this.clear_queue(cx))),
+            );
         let mut list = div()
             .id("queue-scroll")
             .flex()
@@ -484,62 +558,91 @@ impl TuneUnsealApp {
             } else {
                 item.artist.clone()
             };
-            list = list.child(
-                div()
-                    .id(format!("queue-item-{index}"))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(8.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .when(active, |s| s.bg(colors.accent_soft))
-                    .when(!active, |s| s.hover(move |s| s.bg(colors.hover)))
-                    .child(
-                        div()
-                            .w(px(20.))
-                            .text_size(px(12.))
-                            .text_color(if active { colors.accent } else { colors.muted })
-                            .child(if active {
-                                "▶".to_string()
-                            } else {
-                                format!("{}", index + 1)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(if active { colors.accent } else { colors.text })
-                                    .truncate()
-                                    .child(item.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(colors.muted)
-                                    .truncate()
-                                    .child(artist),
-                            ),
+            let row = div()
+                .id(format!("queue-item-{index}"))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .when(active, |s| s.bg(colors.accent_soft))
+                .when(!active, |s| s.hover(move |s| s.bg(colors.hover)))
+                .child(
+                    div()
+                        .id(format!("queue-item-main-{index}"))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .w(px(20.))
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(if active { colors.accent } else { colors.muted })
+                                .child(if active {
+                                    "▶".to_string()
+                                } else {
+                                    format!("{}", index + 1)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(if active { colors.accent } else { colors.text })
+                                        .truncate()
+                                        .child(item.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(colors.muted)
+                                        .truncate()
+                                        .child(artist),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.jump_to_queue_index(index, cx)
+                        })),
+                )
+                .child(
+                    icon_button(
+                        format!("queue-remove-{index}"),
+                        "close",
+                        13.,
+                        colors.muted,
+                        colors.hover,
+                        4.,
                     )
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.jump_to_queue_index(index, cx)
+                        this.remove_queue_item(index, cx)
                     })),
-            );
+                );
+            list = list.child(row);
         }
-        list.into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .flex_1()
+            .min_h(px(0.))
+            .child(header_row)
+            .child(list)
+            .into_any_element()
     }
 
     fn render_lyrics_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors();
-        let _ = cx;
         let current_id = self.snapshot.current.as_ref().map(|c| c.id.clone());
         let lyrics_text = current_id.as_ref().and_then(|id| {
             self.library
@@ -558,7 +661,57 @@ impl TuneUnsealApp {
                 .into_any_element();
         }
         let position_ms = self.snapshot.position.as_millis() as u64;
-        let active = parsed.active_line_at(position_ms);
+        let offset = self.current_lyric_offset();
+        let active = parsed.active_line_at_with_offset(position_ms, offset);
+        if active != self.lyrics_last_active.get() {
+            self.lyrics_last_active.set(active);
+            if let Some(index) = active {
+                self.lyrics_scroll.scroll_to_item(index);
+            }
+        }
+        let offset_btn = |id: &'static str, label: &'static str, delta: i64| {
+            div()
+                .id(id)
+                .px(px(7.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(colors.elevated)
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .text_color(colors.text)
+                .hover(move |s| s.bg(colors.hover))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.adjust_lyric_offset(delta, cx)
+                }))
+        };
+        let controls = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(4.))
+            .child(offset_btn("lyrics-offset-earlier", "提前 0.5s", -500))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(if offset == 0 { colors.muted } else { colors.accent })
+                    .child(lyric_offset_label(offset)),
+            )
+            .child(offset_btn("lyrics-offset-later", "延后 0.5s", 500))
+            .child(
+                div()
+                    .id("lyrics-offset-reset")
+                    .px(px(7.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(colors.muted)
+                    .hover(move |s| s.bg(colors.hover))
+                    .child("重置")
+                    .on_click(cx.listener(|this, _, _window, cx| this.reset_lyric_offset(cx))),
+            );
         let mut list = div()
             .id("lyrics-scroll")
             .flex()
@@ -566,14 +719,20 @@ impl TuneUnsealApp {
             .gap(px(6.))
             .flex_1()
             .min_h(px(0.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.lyrics_scroll);
         for (index, line) in parsed.lines.iter().enumerate() {
             let is_active = active == Some(index);
+            let timestamp_ms = line.timestamp_ms;
             list = list.child(
                 div()
+                    .id(format!("lyric-line-{index}"))
                     .w_full()
                     .px(px(8.))
                     .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(colors.hover))
                     .text_size(px(if is_active { 15. } else { 13. }))
                     .text_color(if is_active { colors.accent } else { colors.muted })
                     .font_weight(if is_active {
@@ -581,10 +740,21 @@ impl TuneUnsealApp {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .child(line.text.clone()),
+                    .child(line.text.clone())
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.seek_to_lyric(timestamp_ms, cx)
+                    })),
             );
         }
-        list.into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .flex_1()
+            .min_h(px(0.))
+            .child(controls)
+            .child(list)
+            .into_any_element()
     }
 
     fn render_spectrum_drawer(&self, cx: &mut Context<Self>) -> Div {

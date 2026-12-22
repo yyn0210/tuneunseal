@@ -116,7 +116,10 @@ fn build_track(
             if let Some(a) = tag.album() {
                 album = a.trim().to_string();
             }
-            if let Some(text) = tag.get_string(ItemKey::Lyrics) {
+            if let Some(text) = tag
+                .get_string(ItemKey::Lyrics)
+                .or_else(|| tag.get_string(ItemKey::UnsyncLyrics))
+            {
                 if !text.trim().is_empty() {
                     inline_lyrics = Some(text.to_string());
                 }
@@ -282,15 +285,115 @@ pub fn add_root_to_library(library: &mut LibraryData, root: &Path, cache_dir: &P
     report
 }
 
+/// Scan a single local audio file (plain or supported encrypted) into a [`Track`].
+pub fn scan_file(path: &Path, cache_dir: &Path) -> Result<Track, String> {
+    let decrypted_dir = cache_dir.join("decrypted");
+    let covers_dir = cache_dir.join("covers");
+    let _ = fs::create_dir_all(&decrypted_dir);
+    let _ = fs::create_dir_all(&covers_dir);
+    if !path.is_file() {
+        return Err(format!("文件不存在：{}", path.display()));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if crypto::is_encrypted_extension(&ext) {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let (decrypted_path, outcome) = crypto::decrypt_cached(&canonical, &decrypted_dir)
+            .map_err(|err| format!("解密失败 {}：{err}", path.display()))?;
+        Ok(build_track(
+            &canonical,
+            Some(&decrypted_path),
+            Some(&outcome.meta),
+            true,
+            &outcome.format,
+            &covers_dir,
+        ))
+    } else if is_plain_audio_extension(&ext) {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        Ok(build_track(&canonical, None, None, false, &ext, &covers_dir))
+    } else {
+        Err(format!("不支持的音频格式：{}", path.display()))
+    }
+}
+
+/// Add individual local files to the library without registering a root folder.
+/// Unsupported, missing or undecodable entries are counted as skipped.
+pub fn add_files_to_library(
+    library: &mut LibraryData,
+    paths: &[PathBuf],
+    cache_dir: &Path,
+) -> ScanReport {
+    let mut report = ScanReport::default();
+    let mut accepted_ids: Vec<String> = Vec::new();
+    for path in paths {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !is_supported_extension(&ext) {
+            report.skipped += 1;
+            continue;
+        }
+        if !path.is_file() {
+            report.skipped += 1;
+            report
+                .errors
+                .push(format!("文件不存在：{}", path.display()));
+            continue;
+        }
+        match scan_file(path, cache_dir) {
+            Ok(track) => {
+                if !accepted_ids.iter().any(|id| id == &track.id) {
+                    accepted_ids.push(track.id.clone());
+                    report.tracks.push(track);
+                }
+            }
+            Err(err) => {
+                report.skipped += 1;
+                report.errors.push(err);
+            }
+        }
+    }
+    merge_tracks(&mut library.tracks, &report.tracks);
+    report
+}
+
 /// Rebuild the track list from all stored roots (drops tracks whose files are gone).
+///
+/// Single-file imports outside every stored root are preserved while their
+/// file still exists; tracks inside roots or missing from disk are removed.
 pub fn rescan_roots(library: &mut LibraryData, cache_dir: &Path) -> ScanReport {
     let roots = library.roots.clone();
+    let previous_tracks = library.tracks.clone();
     let mut merged = ScanReport::default();
-    for root in roots {
-        let report = scan_root(&root, cache_dir);
+    for root in &roots {
+        let report = scan_root(root, cache_dir);
         merged.tracks.extend(report.tracks);
         merged.skipped += report.skipped;
         merged.errors.extend(report.errors);
+    }
+    merged.tracks.sort_by(|a, b| a.path.cmp(&b.path));
+    merged.tracks.dedup_by(|a, b| a.id == b.id);
+
+    for existing in &previous_tracks {
+        if merged.tracks.iter().any(|track| track.id == existing.id) {
+            continue;
+        }
+        if roots.iter().any(|root| existing.path.starts_with(root)) {
+            continue;
+        }
+        let supported = existing
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(is_supported_extension);
+        if supported && existing.path.is_file() {
+            merged.tracks.push(existing.clone());
+        }
     }
     merged.tracks.sort_by(|a, b| a.path.cmp(&b.path));
     merged.tracks.dedup_by(|a, b| a.id == b.id);
@@ -298,7 +401,7 @@ pub fn rescan_roots(library: &mut LibraryData, cache_dir: &Path) -> ScanReport {
     merged
 }
 
-fn merge_tracks(existing: &mut Vec<Track>, incoming: &[Track]) {
+pub fn merge_tracks(existing: &mut Vec<Track>, incoming: &[Track]) {
     for track in incoming {
         if let Some(pos) = existing.iter().position(|t| t.id == track.id) {
             existing[pos] = track.clone();
@@ -425,5 +528,66 @@ mod tests {
         let report = scan_root(&dir.path().join("nope"), &dir.path().join("cache"));
         assert!(report.tracks.is_empty());
         assert!(!report.errors.is_empty());
+    }
+
+    #[test]
+    fn single_file_import_dedupes_and_counts_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.wav");
+        let b = dir.path().join("nested/b.wav");
+        write_test_wav(&a, 0.25);
+        write_test_wav(&b, 0.25);
+        let txt = dir.path().join("note.txt");
+        fs::write(&txt, "not audio").unwrap();
+        let missing = dir.path().join("missing.wav");
+        let cache = dir.path().join("cache");
+        let mut library = LibraryData::default();
+        let report = add_files_to_library(
+            &mut library,
+            &[a.clone(), b.clone(), txt, missing],
+            &cache,
+        );
+        assert_eq!(report.tracks.len(), 2);
+        assert_eq!(report.skipped, 2);
+        assert!(library.roots.is_empty());
+        assert_eq!(library.tracks.len(), 2);
+        // Importing the same files again does not duplicate tracks.
+        add_files_to_library(&mut library, &[a, b], &cache);
+        assert_eq!(library.tracks.len(), 2);
+    }
+
+    #[test]
+    fn rescan_preserves_single_file_tracks_and_drops_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let manual_dir = dir.path().join("manual");
+        let root_song = root.join("root.wav");
+        let manual_song = manual_dir.join("manual.wav");
+        write_test_wav(&root_song, 0.25);
+        write_test_wav(&manual_song, 0.25);
+        let cache = dir.path().join("cache");
+        let mut library = LibraryData::default();
+        add_root_to_library(&mut library, &root, &cache);
+        let manual_report = add_files_to_library(&mut library, &[manual_song.clone()], &cache);
+        assert_eq!(manual_report.tracks.len(), 1);
+        assert_eq!(library.tracks.len(), 2);
+
+        // Rescan keeps the manual track outside roots.
+        let rescan = rescan_roots(&mut library, &cache);
+        assert_eq!(rescan.tracks.len(), 2);
+        assert!(library.tracks.iter().any(|t| t.title == "manual"));
+
+        // Deleting the manual file drops it on the next rescan.
+        fs::remove_file(&manual_song).unwrap();
+        let rescan = rescan_roots(&mut library, &cache);
+        assert_eq!(rescan.tracks.len(), 1);
+        assert_eq!(library.tracks.len(), 1);
+        assert_eq!(library.tracks[0].title, "root");
+
+        // Deleting a root file drops it too.
+        fs::remove_file(&root_song).unwrap();
+        let rescan = rescan_roots(&mut library, &cache);
+        assert!(rescan.tracks.is_empty());
+        assert!(library.tracks.is_empty());
     }
 }

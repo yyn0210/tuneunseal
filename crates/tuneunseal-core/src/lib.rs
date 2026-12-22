@@ -3,11 +3,13 @@
 pub mod crypto;
 pub mod library;
 pub mod lyrics;
+pub mod m3u;
 pub mod model;
 pub mod playlist;
 pub mod queue;
 pub mod sources;
 pub mod store;
+pub mod tags;
 pub mod update;
 
 pub use model::*;
@@ -34,6 +36,36 @@ pub enum CoreError {
     Http(String),
     #[error("{0}")]
     Other(String),
+}
+
+/// Write `bytes` to `path` atomically via a temporary file in the same directory.
+pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), CoreError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{name}.tmp-{}-{}-{seq}",
+        std::process::id(),
+        model::now_ms()
+    ));
+    if let Err(err) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 /// Install the rustls ring crypto provider once (required by reqwest rustls-no-provider).

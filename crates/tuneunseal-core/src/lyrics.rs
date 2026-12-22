@@ -13,6 +13,14 @@ pub struct Lyrics {
     pub lines: Vec<LyricLine>,
 }
 
+pub const LYRIC_OFFSET_STEP_MS: i64 = 500;
+pub const LYRIC_OFFSET_MIN_MS: i64 = -10_000;
+pub const LYRIC_OFFSET_MAX_MS: i64 = 10_000;
+
+pub fn clamp_lyric_offset(offset_ms: i64) -> i64 {
+    offset_ms.clamp(LYRIC_OFFSET_MIN_MS, LYRIC_OFFSET_MAX_MS)
+}
+
 impl Lyrics {
     pub fn parse(lrc: &str) -> Self {
         Self {
@@ -35,6 +43,18 @@ impl Lyrics {
         } else {
             Some(count - 1)
         }
+    }
+
+    /// Like [`Lyrics::active_line_at`] with a per-track offset.
+    ///
+    /// A positive offset delays lyrics: the lookup uses `position_ms - offset_ms`.
+    pub fn active_line_at_with_offset(&self, position_ms: u64, offset_ms: i64) -> Option<usize> {
+        let effective = position_ms as i128 - offset_ms as i128;
+        if effective < 0 {
+            return None;
+        }
+        let effective = effective.min(u64::MAX as i128) as u64;
+        self.active_line_at(effective)
     }
 }
 
@@ -175,5 +195,19 @@ mod tests {
         assert_eq!(lyrics.lines.len(), 1);
         assert_eq!(lyrics.lines[0].text, "ok");
         assert_eq!(lyrics.lines[0].timestamp_ms, 2_000);
+    }
+
+    #[test]
+    fn offset_shifts_active_line_and_clamps() {
+        let lyrics = Lyrics::parse("[00:01.00]A\n[00:03.00]B\n[00:05.00]C");
+        assert_eq!(lyrics.active_line_at_with_offset(1_000, 0), Some(0));
+        // Positive offset delays lyrics: at 3s with +1s we still see line A.
+        assert_eq!(lyrics.active_line_at_with_offset(3_000, 1_000), Some(0));
+        assert_eq!(lyrics.active_line_at_with_offset(4_000, 1_000), Some(1));
+        // Negative offset advances lyrics: at 2s with -1s we show the 3s line.
+        assert_eq!(lyrics.active_line_at_with_offset(2_000, -1_000), Some(1));
+        assert_eq!(lyrics.active_line_at_with_offset(500, 1_000), None);
+        assert_eq!(clamp_lyric_offset(99_000), LYRIC_OFFSET_MAX_MS);
+        assert_eq!(clamp_lyric_offset(-99_000), LYRIC_OFFSET_MIN_MS);
     }
 }

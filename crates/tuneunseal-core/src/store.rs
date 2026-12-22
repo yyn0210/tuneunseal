@@ -1,10 +1,12 @@
 //! JSON persistence, app data/cache directories and corrupt-file recovery.
 
+use crate::lyrics::clamp_lyric_offset;
 use crate::model::{
-    LibraryData, Playlist, Settings, StoredSource, DEFAULT_UPDATE_URL,
+    LibraryData, Playlist, SessionState, Settings, StoredSource, DEFAULT_UPDATE_URL,
 };
 use crate::CoreError;
 use serde::{de::DeserializeOwned, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,7 +115,10 @@ impl Store {
             std::process::id(),
             crate::model::now_ms()
         ));
-        fs::write(&tmp, json.as_bytes())?;
+        if let Err(err) = fs::write(&tmp, json.as_bytes()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         let target = self.data_dir.join(file_name);
         if let Err(err) = fs::rename(&tmp, &target) {
             let _ = fs::remove_file(&tmp);
@@ -172,6 +177,69 @@ impl Store {
 
     pub fn save_sources(&self, sources: &[StoredSource]) -> Result<(), CoreError> {
         self.write_json("sources.json", &sources)
+    }
+
+    pub fn load_session(&self) -> SessionState {
+        let mut session: SessionState = self.read_json("session.json");
+        if session
+            .current_index
+            .is_some_and(|index| index >= session.queue.len())
+        {
+            session.current_index = None;
+            session.position_ms = 0;
+        }
+        session
+    }
+
+    pub fn save_session(&self, session: &SessionState) -> Result<(), CoreError> {
+        self.write_json("session.json", session)
+    }
+
+    pub fn load_lyric_offsets(&self) -> BTreeMap<String, i64> {
+        let path = self.data_dir.join("lyric_offsets.json");
+        match fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(serde_json::Value::Object(map)) => map
+                    .into_iter()
+                    .filter_map(|(track_id, value)| {
+                        let offset = clamp_lyric_offset(value.as_i64()?);
+                        if offset == 0 {
+                            None
+                        } else {
+                            Some((track_id, offset))
+                        }
+                    })
+                    .collect(),
+                Ok(_) => {
+                    self.backup_corrupt(&path);
+                    BTreeMap::new()
+                }
+                Err(_) => {
+                    self.backup_corrupt(&path);
+                    BTreeMap::new()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(_) => {
+                self.backup_corrupt(&path);
+                BTreeMap::new()
+            }
+        }
+    }
+
+    pub fn save_lyric_offsets(&self, offsets: &BTreeMap<String, i64>) -> Result<(), CoreError> {
+        let sanitized: BTreeMap<String, i64> = offsets
+            .iter()
+            .filter_map(|(track_id, offset)| {
+                let offset = clamp_lyric_offset(*offset);
+                if offset == 0 {
+                    None
+                } else {
+                    Some((track_id.clone(), offset))
+                }
+            })
+            .collect();
+        self.write_json("lyric_offsets.json", &sanitized)
     }
 
     /// Delete decrypted audio, remote audio and update-package caches.
@@ -242,6 +310,7 @@ mod tests {
         assert!(settings.auto_check_updates);
         assert_eq!(settings.update_url, DEFAULT_UPDATE_URL);
         assert!(settings.close_to_tray);
+        assert_eq!(settings.playback_speed, 1.0);
 
         settings.theme = ThemeMode::Light;
         settings.volume = 0.35;
@@ -251,6 +320,7 @@ mod tests {
         settings.loudness_enabled = true;
         settings.auto_check_updates = false;
         settings.update_url = "not a url".into();
+        settings.playback_speed = 1.5;
         store.save_settings(&settings).unwrap();
 
         let loaded = store.load_settings();
@@ -261,8 +331,20 @@ mod tests {
         assert_eq!(loaded.eq_gains_db[0], 4.5);
         assert!(loaded.loudness_enabled);
         assert!(!loaded.auto_check_updates);
+        assert_eq!(loaded.playback_speed, 1.5);
         // Invalid URL falls back to the built-in default.
         assert_eq!(loaded.update_url, DEFAULT_UPDATE_URL);
+
+        // Invalid speed values fall back to 1.0; legacy settings without the field load 1.0.
+        settings.playback_speed = 3.0;
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.load_settings().playback_speed, 1.0);
+        fs::write(
+            store.data_dir().join("settings.json"),
+            "{\"theme\":\"dark\"}",
+        )
+        .unwrap();
+        assert_eq!(store.load_settings().playback_speed, 1.0);
     }
 
     #[test]
@@ -343,5 +425,65 @@ mod tests {
         assert!(!store.updates_dir().exists());
         assert!(store.covers_dir().join("cover.jpg").exists());
         assert_eq!(store.load_favorites(), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn session_roundtrip_and_corrupt_recovery() {
+        let (_dir, store) = store();
+        assert_eq!(store.load_session(), SessionState::default());
+        let session = SessionState {
+            queue: vec![crate::model::QueueItem {
+                id: "t1".into(),
+                title: "Track".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                path: PathBuf::from("C:/music/a.mp3"),
+                duration_ms: 5_000,
+                source_label: None,
+            }],
+            current_index: Some(0),
+            position_ms: 1_200,
+        };
+        store.save_session(&session).unwrap();
+        assert_eq!(store.load_session(), session);
+
+        fs::write(store.data_dir().join("session.json"), "{ broken").unwrap();
+        assert_eq!(store.load_session(), SessionState::default());
+        assert!(store.data_dir().join("session.json.corrupt").exists());
+        // Fallback keeps working after a corrupt backup.
+        store.save_session(&session).unwrap();
+        assert_eq!(store.load_session(), session);
+    }
+
+    #[test]
+    fn lyric_offsets_roundtrip_clamp_and_ignore_illegal_entries() {
+        let (_dir, store) = store();
+        assert!(store.load_lyric_offsets().is_empty());
+        let mut offsets = BTreeMap::new();
+        offsets.insert("t1".to_string(), 500);
+        offsets.insert("t2".to_string(), -32_000);
+        offsets.insert("t3".to_string(), 0);
+        store.save_lyric_offsets(&offsets).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(store.data_dir().join("lyric_offsets.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(raw.get("t3").is_none(), "zero offsets are not saved");
+        let loaded = store.load_lyric_offsets();
+        assert_eq!(loaded.get("t1"), Some(&500));
+        assert_eq!(loaded.get("t2"), Some(&-10_000));
+
+        fs::write(
+            store.data_dir().join("lyric_offsets.json"),
+            "{\"good\": 1000, \"bad\": \"oops\", \"zero\": 0}",
+        )
+        .unwrap();
+        let loaded = store.load_lyric_offsets();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("good"), Some(&1_000));
+
+        fs::write(store.data_dir().join("lyric_offsets.json"), "[1, 2]").unwrap();
+        assert!(store.load_lyric_offsets().is_empty());
+        assert!(store.data_dir().join("lyric_offsets.json.corrupt").exists());
     }
 }

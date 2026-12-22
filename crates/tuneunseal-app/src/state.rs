@@ -72,7 +72,11 @@ impl StatusMessage {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Modal {
     NewPlaylist,
+    RenamePlaylist { playlist_id: String },
     AddToPlaylist { track_id: String, track_title: String },
+    EditTags { track_id: String },
+    SpeedPicker,
+    SleepTimerPicker,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,6 +163,28 @@ pub fn format_duration(duration: std::time::Duration) -> String {
     format_ms(duration.as_millis() as u64)
 }
 
+/// Format a lyric offset such as `偏移 +0.5s`, `偏移 -0.5s` or `偏移 0.0s`.
+pub fn lyric_offset_label(offset_ms: i64) -> String {
+    if offset_ms == 0 {
+        "偏移 0.0s".to_string()
+    } else {
+        let seconds = offset_ms as f64 / 1000.0;
+        let sign = if offset_ms > 0 { "+" } else { "" };
+        format!("偏移 {sign}{seconds:.1}s")
+    }
+}
+
+/// Format the sleep timer button label from snapshot fields.
+pub fn sleep_timer_label(remaining_ms: Option<u64>, after_current: bool) -> String {
+    if after_current {
+        "播完停止".to_string()
+    } else if let Some(remaining) = remaining_ms {
+        format!("定时 {}", format_ms(remaining))
+    } else {
+        "定时".to_string()
+    }
+}
+
 /// Deterministic accent index for a title (used for placeholder cover gradients).
 pub fn title_hash(title: &str) -> usize {
     let mut hash: u32 = 2166136261;
@@ -212,5 +238,16 @@ mod tests {
         assert_eq!(format_ms(61_000), "1:01");
         assert_eq!(format_ms(3_600_000 + 61_000), "1:01:01");
         assert_eq!(format_duration(std::time::Duration::from_millis(125_500)), "2:05");
+    }
+
+    #[test]
+    fn formats_lyric_offset_and_sleep_labels() {
+        assert_eq!(lyric_offset_label(0), "偏移 0.0s");
+        assert_eq!(lyric_offset_label(500), "偏移 +0.5s");
+        assert_eq!(lyric_offset_label(-1_000), "偏移 -1.0s");
+        assert_eq!(sleep_timer_label(None, false), "定时");
+        assert_eq!(sleep_timer_label(Some(900_000), false), "定时 15:00");
+        assert_eq!(sleep_timer_label(None, true), "播完停止");
+        assert_eq!(sleep_timer_label(Some(500), true), "播完停止");
     }
 }

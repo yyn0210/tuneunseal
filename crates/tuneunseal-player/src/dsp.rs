@@ -90,14 +90,25 @@ impl BiquadCoeffs {
     }
 }
 
-/// Shared, real-time-updatable DSP settings.
+/// Shared, real-time-updatable DSP settings and decoded media clock.
 ///
 /// The audio source checks a monotonically increasing version once per frame
 /// and rebuilds its filter coefficients only when the settings have changed.
+/// The media clock counts frames pulled from the decoder (before playback
+/// speed resampling), so it reports media time independent of speed/span
+/// boundaries and resets exactly when a media seek is applied.
 #[derive(Debug)]
 pub struct SharedDsp {
     settings: RwLock<DspSettings>,
     version: AtomicU64,
+    clock: Mutex<MediaClockState>,
+}
+
+#[derive(Debug, Default)]
+struct MediaClockState {
+    base: Duration,
+    frames: u64,
+    sample_rate: u32,
 }
 
 impl SharedDsp {
@@ -105,7 +116,50 @@ impl SharedDsp {
         Self {
             settings: RwLock::new(settings.sanitized()),
             version: AtomicU64::new(1),
+            clock: Mutex::new(MediaClockState::default()),
         }
+    }
+
+    /// Reset the media clock to `base` and record the decoder sample rate.
+    pub fn reset_media_clock(&self, base: Duration, sample_rate: u32) {
+        let mut clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        clock.base = base;
+        clock.frames = 0;
+        clock.sample_rate = sample_rate;
+    }
+
+    /// Reset the media clock base while keeping the decoder sample rate.
+    pub fn reset_media_position(&self, base: Duration) {
+        let mut clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        clock.base = base;
+        clock.frames = 0;
+    }
+
+    fn note_decoded_frame(&self, sample_rate: u32) {
+        let mut clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if clock.sample_rate == 0 {
+            clock.sample_rate = sample_rate;
+        }
+        clock.frames = clock.frames.saturating_add(1);
+    }
+
+    /// Media-time position derived from decoded frames plus the seek base.
+    pub fn media_position(&self) -> Duration {
+        let clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sample_rate = clock.sample_rate.max(1) as f64;
+        clock.base + Duration::from_secs_f64(clock.frames as f64 / sample_rate)
     }
 
     /// Sanitizes and publishes new settings.
@@ -382,9 +436,11 @@ where
 {
     pub fn new(inner: D, shared: Arc<SharedDsp>, tap: Arc<Mutex<SpectrumTap>>) -> Self {
         let settings = shared.get();
-        let processor = DspProcessor::new(inner.sample_rate().get(), settings);
+        let sample_rate = inner.sample_rate().get();
+        let processor = DspProcessor::new(sample_rate, settings);
         let last_channels = inner.channels().get() as usize;
         let seen_version = shared.version();
+        shared.reset_media_clock(Duration::ZERO, sample_rate);
         Self {
             inner,
             shared,
@@ -438,6 +494,7 @@ where
             }
         }
         self.processor.process_frame(&mut self.frame);
+        self.shared.note_decoded_frame(sample_rate);
         let mut tap = self
             .tap
             .lock()
@@ -473,15 +530,22 @@ where
     }
 }
 
+/// Frames per reported Rodio span. Finite frame-aligned spans let the mixer's
+/// resampler re-bootstrap periodically, so mid-track speed changes take effect.
+pub const DSP_SOURCE_SPAN_FRAMES: usize = 1024;
+
 impl<D> Source for DspSource<D>
 where
     D: Source<Item = f32>,
 {
     fn current_span_len(&self) -> Option<usize> {
-        // A frame can already be buffered while the underlying decoder reports
-        // its own span.  Reporting `None` avoids advertising a span boundary
-        // (or exhaustion) that does not match the buffered frame boundary.
-        None
+        // A buffered frame is always frame-aligned, and finite spans let Rodio's
+        // UniformSourceIterator re-read sample_rate() when playback speed changes.
+        if self.finished {
+            return Some(0);
+        }
+        let channels = self.inner.channels().get() as usize;
+        Some(channels * DSP_SOURCE_SPAN_FRAMES)
     }
 
     fn channels(&self) -> ChannelCount {
@@ -503,6 +567,8 @@ where
             self.frame.clear();
             self.frame_pos = 0;
             self.finished = false;
+            self.shared
+                .reset_media_clock(pos, self.inner.sample_rate().get());
             if let Ok(mut tap) = self.tap.lock() {
                 tap.clear();
             }
