@@ -13,8 +13,8 @@ use app::TuneUnsealApp;
 use assets::Assets;
 use cli::CliAction;
 use gpui::{
-    point, prelude::*, px, size, App, Bounds, Pixels, Size, TitlebarOptions, WindowBounds,
-    WindowOptions,
+    point, prelude::*, px, size, App, Bounds, Pixels, QuitMode, Size, TitlebarOptions, WindowBounds,
+    WindowDecorations, WindowOptions,
 };
 use tuneunseal_core::APP_VERSION;
 
@@ -129,6 +129,7 @@ fn main() {
 
 fn run_gui() {
     gpui_platform::application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
         .with_assets(Assets)
         .run(|cx: &mut App| {
             widgets::text_input::bind_keys(cx);
@@ -138,8 +139,11 @@ fn run_gui() {
                 window_min_size: Some(min_size),
                 titlebar: Some(TitlebarOptions {
                     title: Some("TuneUnseal".into()),
-                    ..Default::default()
+                    appears_transparent: true,
+                    traffic_light_position: None,
                 }),
+                app_owns_titlebar_drag: true,
+                window_decorations: Some(WindowDecorations::Client),
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| {

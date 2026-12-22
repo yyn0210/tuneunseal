@@ -5,8 +5,8 @@ use crate::state::*;
 use crate::theme::ThemeColors;
 use crate::widgets::{icon, icon_button};
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgba, AnyElement, Div, FontWeight,
-    Rgba, Stateful,
+    div, linear_color_stop, linear_gradient, prelude::*, px, rgba, AnyElement, CursorStyle, Decorations,
+    Div, FontWeight, MouseButton, ResizeEdge, Rgba, Stateful, WindowControlArea,
 };
 
 /// Gradient placeholder cover with a music glyph.
@@ -95,26 +95,127 @@ impl TuneUnsealApp {
         }))
     }
 
-    pub fn render_top_bar(&self, cx: &mut gpui::Context<Self>) -> Div {
+    fn titlebar_drag_region(&self, id: &'static str, client_decorations: bool) -> Stateful<Div> {
+        let mut region = div()
+            .id(id)
+            .flex()
+            .items_center()
+            .window_control_area(WindowControlArea::Drag);
+        if !cfg!(windows) {
+            region = region.on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                if event.click_count >= 2 {
+                    if cfg!(target_os = "macos") {
+                        window.titlebar_double_click();
+                    } else {
+                        window.zoom_window();
+                    }
+                } else {
+                    window.start_window_move();
+                }
+            });
+        }
+        if client_decorations {
+            region = region.on_mouse_down(MouseButton::Right, |event, window, cx| {
+                window.show_window_menu(event.position);
+                cx.stop_propagation();
+            });
+        }
+        region
+    }
+
+    fn titlebar_control_button(
+        &self,
+        control: WindowControlButton,
+        colors: &ThemeColors,
+        cx: &mut gpui::Context<Self>,
+    ) -> Stateful<Div> {
+        let is_close = control == WindowControlButton::Close;
+        let id = match control {
+            WindowControlButton::Minimize => "window-minimize",
+            WindowControlButton::Maximize | WindowControlButton::Restore => "window-maximize",
+            WindowControlButton::Close => "window-close",
+        };
+        let area = match control {
+            WindowControlButton::Minimize => WindowControlArea::Min,
+            WindowControlButton::Maximize | WindowControlButton::Restore => WindowControlArea::Max,
+            WindowControlButton::Close => WindowControlArea::Close,
+        };
+        let mut button = div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(34.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .window_control_area(area)
+            .aria_label(control.label());
+        if is_close {
+            button = button
+                .group("window-close-btn")
+                .hover(move |s| s.bg(colors.error));
+        } else {
+            button = button.hover(move |s| s.bg(colors.hover));
+        }
+        let icon_el = icon(control.icon(), 14., colors.text);
+        let icon_el = if is_close {
+            icon_el.group_hover("window-close-btn", move |s| s.text_color(colors.on_accent))
+        } else {
+            icon_el
+        };
+        let button = button.child(icon_el);
+        if cfg!(windows) {
+            button
+        } else {
+            match control {
+                WindowControlButton::Minimize => {
+                    button.on_click(cx.listener(|this, _, window, cx| this.minimize_window(window, cx)))
+                }
+                WindowControlButton::Maximize | WindowControlButton::Restore => {
+                    button.on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_maximize_window(window, cx)
+                    }))
+                }
+                WindowControlButton::Close => {
+                    button.on_click(cx.listener(|this, _, window, cx| this.close_window(window, cx)))
+                }
+            }
+        }
+    }
+
+    pub fn render_top_bar(&self, window: &gpui::Window, cx: &mut gpui::Context<Self>) -> Div {
         let colors = self.colors();
         let can_back = self.nav_pos > 0;
         let can_forward = self.nav_pos + 1 < self.nav_history.len();
-        div()
+        let client_decorations = matches!(window.window_decorations(), Decorations::Client { .. });
+        let capabilities = window.window_controls();
+        let show_custom_controls = uses_custom_window_controls(
+            cfg!(windows),
+            cfg!(target_os = "macos"),
+            client_decorations,
+        );
+        let control_buttons = window_control_buttons(
+            show_custom_controls,
+            self.window_maximized,
+            capabilities.minimize,
+            capabilities.maximize,
+        );
+        let mut bar = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(10.))
             .h(px(60.))
-            .px(px(16.))
+            .pl(px(if cfg!(target_os = "macos") { 80. } else { 16. }))
+            .pr(px(16.))
             .bg(colors.sidebar)
             .border_b_1()
             .border_color(colors.border)
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                self.titlebar_drag_region("titlebar-brand", client_decorations)
                     .gap(px(8.))
                     .mr(px(6.))
+                    .h(px(60.))
                     .child(
                         div()
                             .flex()
@@ -176,7 +277,11 @@ impl TuneUnsealApp {
                             .child(self.search_input.clone()),
                     ),
             )
-            .child(div().flex_1())
+            .child(
+                self.titlebar_drag_region("titlebar-drag", client_decorations)
+                    .flex_1()
+                    .h(px(60.)),
+            )
             .child(
                 icon_button(
                     "top-theme",
@@ -197,7 +302,104 @@ impl TuneUnsealApp {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_nav(View::Settings, window, cx)
                     })),
+            );
+        if !control_buttons.is_empty() {
+            let mut controls = div().flex().items_center().gap(px(4.)).ml(px(2.));
+            for control in control_buttons {
+                controls = controls.child(self.titlebar_control_button(control, &colors, cx));
+            }
+            bar = bar.child(controls);
+        }
+        bar
+    }
+
+    pub fn render_resize_handles(&self, client_decorations: bool) -> Option<Div> {
+        if !client_decorations {
+            return None;
+        }
+        let handle = |id: &'static str, edge: ResizeEdge, cursor: CursorStyle| {
+            div()
+                .id(id)
+                .absolute()
+                .cursor(cursor)
+                .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
+                    window.start_window_resize(edge);
+                })
+        };
+        let handles = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                handle("resize-top", ResizeEdge::Top, CursorStyle::ResizeUp)
+                    .top_0()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .h(px(4.)),
             )
+            .child(
+                handle("resize-bottom", ResizeEdge::Bottom, CursorStyle::ResizeDown)
+                    .bottom_0()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .h(px(4.)),
+            )
+            .child(
+                handle("resize-left", ResizeEdge::Left, CursorStyle::ResizeLeft)
+                    .left_0()
+                    .top(px(8.))
+                    .bottom(px(8.))
+                    .w(px(4.)),
+            )
+            .child(
+                handle("resize-right", ResizeEdge::Right, CursorStyle::ResizeRight)
+                    .right_0()
+                    .top(px(8.))
+                    .bottom(px(8.))
+                    .w(px(4.)),
+            )
+            .child(
+                handle(
+                    "resize-top-left",
+                    ResizeEdge::TopLeft,
+                    CursorStyle::ResizeUpLeftDownRight,
+                )
+                .top_0()
+                .left_0()
+                .size(px(8.)),
+            )
+            .child(
+                handle(
+                    "resize-top-right",
+                    ResizeEdge::TopRight,
+                    CursorStyle::ResizeUpRightDownLeft,
+                )
+                .top_0()
+                .right_0()
+                .size(px(8.)),
+            )
+            .child(
+                handle(
+                    "resize-bottom-left",
+                    ResizeEdge::BottomLeft,
+                    CursorStyle::ResizeUpRightDownLeft,
+                )
+                .bottom_0()
+                .left_0()
+                .size(px(8.)),
+            )
+            .child(
+                handle(
+                    "resize-bottom-right",
+                    ResizeEdge::BottomRight,
+                    CursorStyle::ResizeUpLeftDownRight,
+                )
+                .bottom_0()
+                .right_0()
+                .size(px(8.)),
+            );
+        Some(handles)
     }
 
     pub fn render_sidebar(&self, cx: &mut gpui::Context<Self>) -> AnyElement {

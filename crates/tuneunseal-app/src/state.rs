@@ -96,6 +96,91 @@ impl Default for UpdateUiState {
     }
 }
 
+/// A window control rendered in the custom titlebar on Windows/Linux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowControlButton {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+impl WindowControlButton {
+    pub fn icon(self) -> &'static str {
+        match self {
+            WindowControlButton::Minimize => "window-minimize",
+            WindowControlButton::Maximize => "window-maximize",
+            WindowControlButton::Restore => "window-restore",
+            WindowControlButton::Close => "close",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WindowControlButton::Minimize => "最小化",
+            WindowControlButton::Maximize => "最大化",
+            WindowControlButton::Restore => "还原",
+            WindowControlButton::Close => "关闭",
+        }
+    }
+}
+
+/// Whether the current platform/window state renders custom window controls.
+/// Windows always uses custom controls; macOS keeps native traffic lights; Linux only
+/// renders custom controls when client-side decorations are active.
+pub fn uses_custom_window_controls(
+    is_windows: bool,
+    is_macos: bool,
+    client_decorations: bool,
+) -> bool {
+    is_windows || (!is_macos && client_decorations)
+}
+
+/// Ordered titlebar buttons for the current window state and platform capabilities.
+pub fn window_control_buttons(
+    show_custom_controls: bool,
+    maximized: bool,
+    can_minimize: bool,
+    can_maximize: bool,
+) -> Vec<WindowControlButton> {
+    if !show_custom_controls {
+        return Vec::new();
+    }
+    let mut buttons = Vec::with_capacity(3);
+    if can_minimize {
+        buttons.push(WindowControlButton::Minimize);
+    }
+    if can_maximize {
+        buttons.push(if maximized {
+            WindowControlButton::Restore
+        } else {
+            WindowControlButton::Maximize
+        });
+    }
+    buttons.push(WindowControlButton::Close);
+    buttons
+}
+
+/// How the main window should respond to a close request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowCloseAction {
+    HideToTray,
+    CloseWindow,
+}
+
+/// Decide whether closing the main window hides it to the tray or closes the app window.
+pub fn resolve_window_close(
+    is_windows: bool,
+    close_to_tray: bool,
+    quitting: bool,
+) -> WindowCloseAction {
+    if is_windows && close_to_tray && !quitting {
+        WindowCloseAction::HideToTray
+    } else {
+        WindowCloseAction::CloseWindow
+    }
+}
+
 /// Keyboard actions resolved from a key event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortcut {
@@ -249,5 +334,83 @@ mod tests {
         assert_eq!(sleep_timer_label(Some(900_000), false), "定时 15:00");
         assert_eq!(sleep_timer_label(None, true), "播完停止");
         assert_eq!(sleep_timer_label(Some(500), true), "播完停止");
+    }
+
+    #[test]
+    fn titlebar_custom_controls_follow_platform_policy() {
+        assert!(uses_custom_window_controls(true, false, false));
+        assert!(!uses_custom_window_controls(false, true, true));
+        assert!(!uses_custom_window_controls(false, true, false));
+        assert!(uses_custom_window_controls(false, false, true));
+        assert!(!uses_custom_window_controls(false, false, false));
+    }
+
+    #[test]
+    fn titlebar_buttons_order_and_capabilities() {
+        assert_eq!(
+            window_control_buttons(true, false, true, true),
+            vec![
+                WindowControlButton::Minimize,
+                WindowControlButton::Maximize,
+                WindowControlButton::Close,
+            ]
+        );
+        assert_eq!(
+            window_control_buttons(true, true, true, true),
+            vec![
+                WindowControlButton::Minimize,
+                WindowControlButton::Restore,
+                WindowControlButton::Close,
+            ]
+        );
+        assert_eq!(
+            window_control_buttons(true, false, false, true),
+            vec![WindowControlButton::Maximize, WindowControlButton::Close]
+        );
+        assert_eq!(
+            window_control_buttons(true, true, true, false),
+            vec![WindowControlButton::Minimize, WindowControlButton::Close]
+        );
+        assert_eq!(
+            window_control_buttons(true, false, false, false),
+            vec![WindowControlButton::Close]
+        );
+        assert!(window_control_buttons(false, false, true, true).is_empty());
+    }
+
+    #[test]
+    fn titlebar_button_icons_and_labels() {
+        assert_eq!(WindowControlButton::Minimize.icon(), "window-minimize");
+        assert_eq!(WindowControlButton::Minimize.label(), "最小化");
+        assert_eq!(WindowControlButton::Maximize.icon(), "window-maximize");
+        assert_eq!(WindowControlButton::Maximize.label(), "最大化");
+        assert_eq!(WindowControlButton::Restore.icon(), "window-restore");
+        assert_eq!(WindowControlButton::Restore.label(), "还原");
+        assert_eq!(WindowControlButton::Close.icon(), "close");
+        assert_eq!(WindowControlButton::Close.label(), "关闭");
+    }
+
+    #[test]
+    fn window_close_hides_to_tray_only_on_windows_when_enabled() {
+        assert_eq!(
+            resolve_window_close(true, true, false),
+            WindowCloseAction::HideToTray
+        );
+        assert_eq!(
+            resolve_window_close(true, false, false),
+            WindowCloseAction::CloseWindow
+        );
+        assert_eq!(
+            resolve_window_close(true, true, true),
+            WindowCloseAction::CloseWindow
+        );
+        assert_eq!(
+            resolve_window_close(false, true, false),
+            WindowCloseAction::CloseWindow
+        );
+        assert_eq!(
+            resolve_window_close(false, false, true),
+            WindowCloseAction::CloseWindow
+        );
     }
 }

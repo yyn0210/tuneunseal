@@ -102,6 +102,7 @@ pub struct TuneUnsealApp {
     pub(crate) update_task_running: bool,
     pub(crate) system: Option<SystemIntegration>,
     pub(crate) root_focus: FocusHandle,
+    pub(crate) window_maximized: bool,
     quitting_flag: Arc<AtomicBool>,
     close_to_tray_flag: Arc<AtomicBool>,
     events_tx: mpsc::Sender<AppEvent>,
@@ -199,21 +200,32 @@ impl TuneUnsealApp {
 
         let quitting_flag = Arc::new(AtomicBool::new(false));
         let close_to_tray_flag = Arc::new(AtomicBool::new(settings.close_to_tray));
+        let window_maximized = window.is_maximized();
         {
             let quit = quitting_flag.clone();
             let close_to_tray = close_to_tray_flag.clone();
             window.on_window_should_close(cx, move |_window, _cx| {
-                if cfg!(windows)
-                    && close_to_tray.load(Ordering::Relaxed)
-                    && !quit.load(Ordering::Relaxed)
-                {
-                    let _ = platform::hide_main_window();
-                    false
-                } else {
-                    true
+                match resolve_window_close(
+                    cfg!(windows),
+                    close_to_tray.load(Ordering::Relaxed),
+                    quit.load(Ordering::Relaxed),
+                ) {
+                    WindowCloseAction::HideToTray => {
+                        let _ = platform::hide_main_window();
+                        false
+                    }
+                    WindowCloseAction::CloseWindow => true,
                 }
             });
         }
+        cx.observe_window_bounds(window, |this, window, cx| {
+            let maximized = window.is_maximized();
+            if this.window_maximized != maximized {
+                this.window_maximized = maximized;
+                cx.notify();
+            }
+        })
+        .detach();
 
         let (events_tx, events_rx) = mpsc::channel::<AppEvent>();
         let system = Some(SystemIntegration::start());
@@ -267,6 +279,7 @@ impl TuneUnsealApp {
             update_task_running: false,
             system,
             root_focus,
+            window_maximized,
             quitting_flag,
             close_to_tray_flag,
             events_tx,
@@ -296,6 +309,37 @@ impl TuneUnsealApp {
 
     pub fn colors(&self) -> ThemeColors {
         theme(self.settings.theme)
+    }
+
+    // ------------------------------------------------------------------ window controls
+
+    pub fn minimize_window(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        window.minimize_window();
+    }
+
+    pub fn toggle_maximize_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.zoom_window();
+        let maximized = window.is_maximized();
+        if self.window_maximized != maximized {
+            self.window_maximized = maximized;
+        }
+        cx.notify();
+    }
+
+    pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match resolve_window_close(
+            cfg!(windows),
+            self.close_to_tray_flag.load(Ordering::Relaxed),
+            self.quitting_flag.load(Ordering::Relaxed),
+        ) {
+            WindowCloseAction::HideToTray => {
+                let _ = platform::hide_main_window();
+                cx.notify();
+            }
+            WindowCloseAction::CloseWindow => {
+                window.remove_window();
+            }
+        }
     }
 
     // ------------------------------------------------------------------ status & navigation
@@ -2041,8 +2085,12 @@ impl Drop for TuneUnsealApp {
 }
 
 impl Render for TuneUnsealApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
+        let client_decorations = matches!(
+            window.window_decorations(),
+            gpui::Decorations::Client { .. }
+        );
         let mut middle = div()
             .flex()
             .flex_row()
@@ -2069,9 +2117,12 @@ impl Render for TuneUnsealApp {
                 let paths = paths.paths().to_vec();
                 this.handle_paths_drop(paths, cx);
             }))
-            .child(self.render_top_bar(cx))
+            .child(self.render_top_bar(window, cx))
             .child(middle)
             .child(self.render_player_bar(cx));
+        if let Some(handles) = self.render_resize_handles(client_decorations) {
+            root = root.child(handles);
+        }
         if let Some(modal) = self.modal.clone() {
             root = root.child(self.render_modal(modal, cx));
         }
