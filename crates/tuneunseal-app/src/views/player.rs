@@ -40,7 +40,7 @@ fn draw_slider(bounds: Bounds<Pixels>, ratio: f32, colors: &ThemeColors, window:
     window.paint_quad(quad(knob, px(6.), colors.accent, px(0.), transparent_black(), Default::default()));
 }
 
-fn slider_canvas(
+pub(crate) fn slider_canvas(
     ratio: f32,
     colors: ThemeColors,
     cell: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -437,7 +437,12 @@ impl TuneUnsealApp {
                 DrawerTab::Queue,
                 "queue",
                 self.drawer == Some(DrawerTab::Queue),
-            ));
+            ))
+            .child(
+                icon_button("player-mini", "mini-player", 18., colors.text, colors.hover, 6.)
+                    .aria_label("迷你播放器")
+                    .on_click(cx.listener(|this, _, window, cx| this.enter_mini(window, cx))),
+            );
 
         div()
             .flex()
@@ -452,6 +457,322 @@ impl TuneUnsealApp {
             .child(left)
             .child(center)
             .child(right)
+    }
+
+    pub fn render_mini_player(&self, window: &gpui::Window, cx: &mut Context<Self>) -> Div {
+        let colors = self.colors();
+        let snapshot = &self.snapshot;
+        let current = snapshot.current.clone();
+        let playing = snapshot.is_playing;
+        let has_track = current.is_some();
+
+        let track_row = match current {
+            Some(cur) => {
+                let track = self.library.tracks.iter().find(|t| t.id == cur.id).cloned();
+                let cover = match &track {
+                    Some(t) => self.track_cover(t, 64.),
+                    None => placeholder_cover(&cur.title, 64., &colors),
+                };
+                let display_title = track
+                    .as_ref()
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| cur.title.clone());
+                let display_artist = track
+                    .as_ref()
+                    .map(|t| t.artist.clone())
+                    .unwrap_or_else(|| cur.artist.clone());
+                let artist_line = match &cur.source_label {
+                    Some(source) => {
+                        if display_artist.is_empty() {
+                            source.clone()
+                        } else {
+                            format!("{} · {}", display_artist, source)
+                        }
+                    }
+                    None => {
+                        if display_artist.is_empty() {
+                            "未知歌手".to_string()
+                        } else {
+                            display_artist
+                        }
+                    }
+                };
+                let mut row = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(cover)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.text)
+                                    .truncate()
+                                    .child(display_title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(colors.muted)
+                                    .truncate()
+                                    .child(artist_line),
+                            ),
+                    );
+                if cur.source_label.is_none() {
+                    let track_id = cur.id.clone();
+                    let is_fav = self.favorites.contains(&cur.id);
+                    row = row.child(
+                        icon_button(
+                            "mini-favorite",
+                            if is_fav { "heart-filled" } else { "heart" },
+                            18.,
+                            if is_fav { colors.accent } else { colors.muted },
+                            colors.hover,
+                            6.,
+                        )
+                        .aria_label(if is_fav { "取消收藏" } else { "收藏" })
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.toggle_favorite(&track_id, cx)
+                        })),
+                    );
+                }
+                row
+            }
+            None => div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(12.))
+                .child(placeholder_cover("未在播放", 64., &colors))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.text)
+                                .child("未在播放"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(colors.muted)
+                                .child("选择一首歌曲开始播放"),
+                        ),
+                ),
+        };
+
+        let duration_ms = snapshot.duration.as_millis() as f32;
+        let position_ms = snapshot.position.as_millis() as f32;
+        let ratio = if duration_ms > 0.0 {
+            (position_ms / duration_ms).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let progress_cell = Rc::new(Cell::new(None));
+        let cell_canvas = progress_cell.clone();
+        let cell_down = progress_cell.clone();
+        let cell_move = progress_cell.clone();
+        let progress = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .h(px(20.))
+            .child(
+                div()
+                    .w(px(36.))
+                    .text_size(px(11.))
+                    .text_color(colors.muted)
+                    .child(format_duration(snapshot.position)),
+            )
+            .child(
+                div()
+                    .id("mini-progress")
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(px(20.))
+                    .cursor_pointer()
+                    .child(slider_canvas(ratio, colors, cell_canvas))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            if let Some(bounds) = cell_down.get() {
+                                this.seek_ratio(ratio_from_x(event.position.x, bounds));
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
+                        if event.dragging() {
+                            if let Some(bounds) = cell_move.get() {
+                                this.seek_ratio(ratio_from_x(event.position.x, bounds));
+                                cx.notify();
+                            }
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(36.))
+                    .text_size(px(11.))
+                    .text_color(colors.muted)
+                    .child(format_duration(snapshot.duration)),
+            );
+
+        let mode_icon = match snapshot.mode {
+            PlayMode::Sequential => "repeat",
+            PlayMode::RepeatAll => "repeat",
+            PlayMode::RepeatOne => "repeat-one",
+            PlayMode::Shuffle => "shuffle",
+        };
+        let mode_color = if snapshot.mode == PlayMode::Sequential {
+            colors.muted
+        } else {
+            colors.accent
+        };
+        let play_button = div()
+            .id("mini-play")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(38.))
+            .rounded(px(19.))
+            .cursor_pointer()
+            .bg(if has_track { colors.accent } else { colors.elevated })
+            .hover(move |s| s.bg(if has_track { colors.accent_hover } else { colors.hover }))
+            .aria_label(if playing { "暂停" } else { "播放" })
+            .child(icon(
+                if playing { "pause" } else { "play" },
+                17.,
+                if has_track { colors.on_accent } else { colors.muted },
+            ))
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.toggle_playback();
+                cx.notify();
+            }));
+
+        let muted = self.settings.muted;
+        let volume = self.settings.volume;
+        let volume_cell = Rc::new(Cell::new(None));
+        let vol_canvas = volume_cell.clone();
+        let vol_down = volume_cell.clone();
+        let vol_move = volume_cell.clone();
+        let volume_slider = div()
+            .id("mini-volume-slider")
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(px(72.))
+            .h(px(20.))
+            .cursor_pointer()
+            .child(slider_canvas(volume, colors, vol_canvas))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    if let Some(bounds) = vol_down.get() {
+                        this.set_volume(ratio_from_x(event.position.x, bounds));
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
+                if event.dragging() {
+                    if let Some(bounds) = vol_move.get() {
+                        this.set_volume(ratio_from_x(event.position.x, bounds));
+                        cx.notify();
+                    }
+                }
+            }));
+
+        let controls = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .h(px(42.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        icon_button("mini-mode", mode_icon, 17., mode_color, colors.hover, 5.)
+                            .aria_label("切换播放模式")
+                            .on_click(cx.listener(|this, _, _window, cx| this.cycle_play_mode(cx))),
+                    )
+                    .child(
+                        icon_button("mini-prev", "prev", 18., colors.text, colors.hover, 5.)
+                            .aria_label("上一曲")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.engine_previous();
+                                cx.notify();
+                            })),
+                    )
+                    .child(play_button)
+                    .child(
+                        icon_button("mini-next", "next", 18., colors.text, colors.hover, 5.)
+                            .aria_label("下一曲")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.engine_next();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        icon_button(
+                            "mini-mute",
+                            if muted || volume <= 0.001 { "volume-x" } else { "volume" },
+                            17.,
+                            colors.text,
+                            colors.hover,
+                            5.,
+                        )
+                        .aria_label(if muted || volume <= 0.001 { "取消静音" } else { "静音" })
+                        .on_click(cx.listener(|this, _, _window, cx| this.toggle_mute(cx))),
+                    )
+                    .child(volume_slider),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(self.render_mini_title_bar(window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .child(track_row)
+                    .child(progress)
+                    .child(controls),
+            )
     }
 
     pub fn render_drawer(&self, tab: DrawerTab, cx: &mut Context<Self>) -> Div {
@@ -481,12 +802,32 @@ impl TuneUnsealApp {
                     })),
             );
         }
-        header = header
-            .child(div().flex_1())
-            .child(
-                icon_button("drawer-close", "close", 14., colors.muted, colors.hover, 4.)
-                    .on_click(cx.listener(|this, _, _window, cx| this.close_drawer(cx))),
+        header = header.child(div().flex_1());
+        if tab == DrawerTab::Lyrics {
+            header = header.child(
+                div()
+                    .id("drawer-lyrics-immersive")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(colors.text)
+                    .hover(move |s| s.bg(colors.hover))
+                    .aria_label("进入沉浸歌词")
+                    .child(icon("lyrics", 13., colors.accent))
+                    .child("沉浸歌词")
+                    .on_click(cx.listener(|this, _, window, cx| this.enter_immersive_lyrics(window, cx))),
             );
+        }
+        header = header.child(
+            icon_button("drawer-close", "close", 14., colors.muted, colors.hover, 4.)
+                .on_click(cx.listener(|this, _, _window, cx| this.close_drawer(cx))),
+        );
 
         let body: AnyElement = match tab {
             DrawerTab::Queue => self.render_queue_drawer(cx),

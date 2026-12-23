@@ -47,6 +47,7 @@ const ICONS: &[(&str, &str)] = &[
     ("window-minimize", include_str!("../assets/icons/window-minimize.svg")),
     ("window-maximize", include_str!("../assets/icons/window-maximize.svg")),
     ("window-restore", include_str!("../assets/icons/window-restore.svg")),
+    ("mini-player", include_str!("../assets/icons/mini-player.svg")),
 ];
 
 impl AssetSource for Assets {

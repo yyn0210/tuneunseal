@@ -5,8 +5,8 @@ use crate::state::*;
 use crate::theme::{theme, ui_font, ThemeColors};
 use crate::widgets::{TextArea, TextInput};
 use gpui::{
-    div, prelude::*, px, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
-    Render, ScrollHandle, Window,
+    div, prelude::*, px, size, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
+    Pixels, Render, ScrollHandle, Size, Window,
 };
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -103,6 +103,12 @@ pub struct TuneUnsealApp {
     pub(crate) system: Option<SystemIntegration>,
     pub(crate) root_focus: FocusHandle,
     pub(crate) window_maximized: bool,
+    pub(crate) ui_mode: ModeState,
+    pub(crate) full_min_size: (f32, f32),
+    pub(crate) immersive_scroll: ScrollHandle,
+    pub(crate) immersive_last_active: Cell<Option<usize>>,
+    pub(crate) immersive_center_pending: Cell<bool>,
+    pending_restore_maximize: Option<(f32, f32)>,
     quitting_flag: Arc<AtomicBool>,
     close_to_tray_flag: Arc<AtomicBool>,
     events_tx: mpsc::Sender<AppEvent>,
@@ -154,8 +160,21 @@ fn make_text_area(
     })
 }
 
+fn capture_saved_window(window: &Window) -> SavedFullWindow {
+    let bounds = window.window_bounds().get_bounds();
+    SavedFullWindow {
+        bounds: WindowRect::new(
+            f32::from(bounds.origin.x),
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        ),
+        maximized: window.is_maximized(),
+    }
+}
+
 impl TuneUnsealApp {
-    pub fn new(cx: &mut Context<Self>, window: &mut Window) -> Self {
+    pub fn new(cx: &mut Context<Self>, window: &mut Window, min_size: Size<Pixels>) -> Self {
         let store = Store::app_defaults().unwrap_or_else(|_| {
             let base = std::env::temp_dir().join("TuneUnseal");
             Store::new(base.join("data"), base.join("cache"))
@@ -220,8 +239,27 @@ impl TuneUnsealApp {
         }
         cx.observe_window_bounds(window, |this, window, cx| {
             let maximized = window.is_maximized();
+            let mut changed = false;
             if this.window_maximized != maximized {
                 this.window_maximized = maximized;
+                changed = true;
+            }
+            if let Some((target_w, target_h)) = this.pending_restore_maximize {
+                if !maximized {
+                    let current = window.bounds().size;
+                    let width = f32::from(current.width);
+                    let height = f32::from(current.height);
+                    if (width - target_w).abs() <= 2.0 && (height - target_h).abs() <= 2.0 {
+                        this.pending_restore_maximize = None;
+                        window.zoom_window();
+                        changed = true;
+                    }
+                }
+            }
+            if this.enforce_mode_min_size(window) {
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
         })
@@ -280,6 +318,12 @@ impl TuneUnsealApp {
             system,
             root_focus,
             window_maximized,
+            ui_mode: ModeState::new(),
+            full_min_size: (f32::from(min_size.width), f32::from(min_size.height)),
+            immersive_scroll: ScrollHandle::new(),
+            immersive_last_active: Cell::new(None),
+            immersive_center_pending: Cell::new(false),
+            pending_restore_maximize: None,
             quitting_flag,
             close_to_tray_flag,
             events_tx,
@@ -340,6 +384,125 @@ impl TuneUnsealApp {
                 window.remove_window();
             }
         }
+    }
+
+    fn enforce_mode_min_size(&self, window: &mut Window) -> bool {
+        if window.is_maximized() || window.is_fullscreen() {
+            return false;
+        }
+        let current = window.bounds().size;
+        let width = f32::from(current.width);
+        let height = f32::from(current.height);
+        let mode = self.ui_mode.mode();
+        if window_needs_mode_clamp(mode, width, height, self.full_min_size) {
+            let (width, height) = clamp_window_size_to_mode(mode, width, height, self.full_min_size);
+            window.resize(size(px(width), px(height)));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn unmaximize_window_for_mini(window: &mut Window) {
+        #[cfg(windows)]
+        {
+            platform::restore_main_window();
+        }
+        #[cfg(not(windows))]
+        {
+            if window.is_maximized() {
+                window.zoom_window();
+            }
+        }
+        let _ = window;
+    }
+
+    fn apply_mode_change(&mut self, change: ModeChange, window: &mut Window, cx: &mut Context<Self>) {
+        if !change.mode_changed {
+            return;
+        }
+        if let Some(saved) = change.saved_for_mini {
+            if saved.maximized {
+                Self::unmaximize_window_for_mini(window);
+            }
+            self.pending_restore_maximize = None;
+            self.window_maximized = false;
+            window.resize(size(px(MINI_WINDOW_WIDTH), px(MINI_WINDOW_HEIGHT)));
+        }
+        if let Some(saved) = change.restore_window {
+            // The window may have been maximized while in the mini player.
+            // Restore it to a normal window first so the saved bounds are
+            // applied to the normal placement, then re-maximize if needed.
+            if window.is_maximized() {
+                Self::unmaximize_window_for_mini(window);
+            }
+            let (min_w, min_h) = mode_min_size(UiMode::Normal, self.full_min_size);
+            let width = saved.bounds.width.max(min_w);
+            let height = saved.bounds.height.max(min_h);
+            self.pending_restore_maximize = if saved.maximized {
+                Some((width, height))
+            } else {
+                None
+            };
+            self.window_maximized = false;
+            #[cfg(windows)]
+            {
+                let current = capture_saved_window(window).bounds;
+                let dx = saved.bounds.x - current.x;
+                let dy = saved.bounds.y - current.y;
+                if dx.abs() > 0.5 || dy.abs() > 0.5 {
+                    platform::offset_main_window(dx, dy);
+                }
+            }
+            window.resize(size(px(width), px(height)));
+            // If the current size already matches the saved bounds the bounds
+            // observer may not fire, so apply the pending maximize right away.
+            let current = window.bounds().size;
+            if self.pending_restore_maximize.is_some()
+                && !window.is_maximized()
+                && (f32::from(current.width) - width).abs() <= 2.0
+                && (f32::from(current.height) - height).abs() <= 2.0
+            {
+                self.pending_restore_maximize = None;
+                window.zoom_window();
+            }
+        }
+        if let Some(return_state) = change.restore_view {
+            self.view = return_state.view;
+            self.drawer = return_state.drawer;
+        }
+        match change.mode {
+            UiMode::ImmersiveLyrics => {
+                self.immersive_last_active.set(None);
+                self.immersive_center_pending.set(true);
+            }
+            UiMode::Mini | UiMode::Normal => {
+                self.immersive_center_pending.set(false);
+            }
+        }
+        let _ = window.focus(&self.root_focus, cx);
+        cx.notify();
+    }
+
+    pub fn enter_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = capture_saved_window(window);
+        let change = self.ui_mode.enter_mini(current);
+        self.apply_mode_change(change, window, cx);
+    }
+
+    pub fn exit_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let change = self.ui_mode.exit_mini();
+        self.apply_mode_change(change, window, cx);
+    }
+
+    pub fn enter_immersive_lyrics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let change = self.ui_mode.enter_immersive(self.view.clone(), self.drawer);
+        self.apply_mode_change(change, window, cx);
+    }
+
+    pub fn exit_immersive_lyrics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let change = self.ui_mode.exit_immersive();
+        self.apply_mode_change(change, window, cx);
     }
 
     // ------------------------------------------------------------------ status & navigation
@@ -515,11 +678,15 @@ impl TuneUnsealApp {
                 self.start_scan_folder_pick(cx);
             }
             Shortcut::FocusSearch => {
-                let handle = self.search_input.read(cx).focus_handle(cx);
-                window.focus(&handle, cx);
+                if self.ui_mode.mode() == UiMode::Normal {
+                    let handle = self.search_input.read(cx).focus_handle(cx);
+                    window.focus(&handle, cx);
+                }
             }
             Shortcut::ToggleLyrics => {
-                self.toggle_drawer(DrawerTab::Lyrics, cx);
+                if self.ui_mode.mode() == UiMode::Normal {
+                    self.toggle_drawer(DrawerTab::Lyrics, cx);
+                }
             }
             Shortcut::Escape => {
                 if self.modal.is_some() {
@@ -529,10 +696,19 @@ impl TuneUnsealApp {
                     cx.notify();
                 } else if text_focused {
                     let _ = window.focus(&self.root_focus, cx);
-                } else if self.drawer.is_some() {
-                    self.drawer = None;
+                    cx.notify();
+                } else {
+                    match self.ui_mode.mode() {
+                        UiMode::Mini => self.exit_mini(window, cx),
+                        UiMode::ImmersiveLyrics => self.exit_immersive_lyrics(window, cx),
+                        UiMode::Normal => {
+                            if self.drawer.is_some() {
+                                self.drawer = None;
+                            }
+                            cx.notify();
+                        }
+                    }
                 }
-                cx.notify();
             }
         }
     }
@@ -746,6 +922,10 @@ impl TuneUnsealApp {
         }
         let _ = self.store.save_lyric_offsets(&self.lyric_offsets);
         self.lyrics_last_active.set(None);
+        self.immersive_last_active.set(None);
+        if self.ui_mode.mode() == UiMode::ImmersiveLyrics {
+            self.immersive_center_pending.set(true);
+        }
         cx.notify();
     }
 
@@ -757,6 +937,10 @@ impl TuneUnsealApp {
             let _ = self.store.save_lyric_offsets(&self.lyric_offsets);
         }
         self.lyrics_last_active.set(None);
+        self.immersive_last_active.set(None);
+        if self.ui_mode.mode() == UiMode::ImmersiveLyrics {
+            self.immersive_center_pending.set(true);
+        }
         cx.notify();
     }
 
@@ -765,7 +949,7 @@ impl TuneUnsealApp {
             return;
         }
         let offset = self.current_lyric_offset();
-        let target = (timestamp_ms as i64 - offset).max(0) as u64;
+        let target = lyric_seek_target(timestamp_ms, offset);
         self.engine.seek(Duration::from_millis(target));
         cx.notify();
     }
@@ -1606,6 +1790,10 @@ impl TuneUnsealApp {
             != old.current.as_ref().map(|c| c.id.clone());
         if current_changed {
             self.lyrics_last_active.set(None);
+            self.immersive_last_active.set(None);
+            if self.ui_mode.mode() == UiMode::ImmersiveLyrics {
+                self.immersive_center_pending.set(true);
+            }
         }
         let position_jump = old.current == snapshot.current
             && snapshot.is_playing
@@ -2091,16 +2279,7 @@ impl Render for TuneUnsealApp {
             window.window_decorations(),
             gpui::Decorations::Client { .. }
         );
-        let mut middle = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_h(px(0.))
-            .child(self.render_sidebar(cx))
-            .child(self.render_main(cx));
-        if let Some(tab) = self.drawer {
-            middle = middle.child(self.render_drawer(tab, cx));
-        }
+        let mode = self.ui_mode.mode();
         let mut root = div()
             .id("tuneunseal-root")
             .relative()
@@ -2116,10 +2295,36 @@ impl Render for TuneUnsealApp {
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 let paths = paths.paths().to_vec();
                 this.handle_paths_drop(paths, cx);
-            }))
-            .child(self.render_top_bar(window, cx))
-            .child(middle)
-            .child(self.render_player_bar(cx));
+            }));
+        match mode {
+            UiMode::Mini => {
+                root = root.child(self.render_mini_player(window, cx));
+            }
+            UiMode::ImmersiveLyrics => {
+                root = root.child(self.render_immersive_lyrics(window, cx));
+            }
+            UiMode::Normal => {
+                let mut middle = div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(self.render_sidebar(cx))
+                    .child(self.render_main(cx));
+                if let Some(tab) = self.drawer {
+                    middle = middle.child(self.render_drawer(tab, cx));
+                }
+                root = root
+                    .child(self.render_top_bar(window, cx))
+                    .child(middle)
+                    .child(self.render_player_bar(cx));
+            }
+        }
+        if mode != UiMode::Normal {
+            if let Some(status) = self.render_status_bar(cx) {
+                root = root.child(status);
+            }
+        }
         if let Some(handles) = self.render_resize_handles(client_decorations) {
             root = root.child(handles);
         }

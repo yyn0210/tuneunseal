@@ -202,6 +202,29 @@ pub fn hide_main_window() -> bool {
     false
 }
 
+/// Restore a maximized main window to its normal placement. Returns true when
+/// the window was maximized and has been restored.
+#[allow(dead_code)]
+pub fn restore_main_window() -> bool {
+    #[cfg(windows)]
+    {
+        return windows_impl::restore_main_window();
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// Move the main window without changing its size by a logical-pixel delta.
+#[allow(dead_code)]
+pub fn offset_main_window(_dx: f32, _dy: f32) -> bool {
+    #[cfg(windows)]
+    {
+        return windows_impl::offset_main_window(_dx, _dy);
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
@@ -213,9 +236,10 @@ mod windows_impl {
 
     use windows::core::{w, BOOL, PCWSTR};
     use windows::Win32::Foundation::{
-        GetLastError, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+        GetLastError, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT};
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -223,11 +247,12 @@ mod windows_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
         DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW, GetSystemMetrics,
-        GetWindowTextW, GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassExW,
-        SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, HMENU, HWND_MESSAGE, IMAGE_FLAGS,
-        MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-        WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsZoomed, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, HICON,
+        HMENU, HWND_MESSAGE, IMAGE_FLAGS, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
     };
 
     /// Title of the GPUI main window, owned by the application layer.
@@ -783,6 +808,39 @@ mod windows_impl {
         };
         let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
         true
+    }
+
+    #[allow(dead_code)]
+    pub fn restore_main_window() -> bool {
+        let Some(hwnd) = find_main_window() else {
+            return false;
+        };
+        unsafe {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn offset_main_window(dx: f32, dy: f32) -> bool {
+        let Some(hwnd) = find_main_window() else {
+            return false;
+        };
+        unsafe {
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return false;
+            }
+            let x = rect.left + (dx * scale).round() as i32;
+            let y = rect.top + (dy * scale).round() as i32;
+            SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_ok()
+        }
     }
 }
 

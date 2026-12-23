@@ -183,6 +183,117 @@ impl TuneUnsealApp {
         }
     }
 
+    fn compact_title_bar(
+        &self,
+        id: &'static str,
+        drag_id: &'static str,
+        title: &'static str,
+        icon_name: &'static str,
+        window: &gpui::Window,
+        action: Option<Stateful<Div>>,
+        cx: &mut gpui::Context<Self>,
+    ) -> Stateful<Div> {
+        let colors = self.colors();
+        let client_decorations = matches!(window.window_decorations(), Decorations::Client { .. });
+        let capabilities = window.window_controls();
+        let show_custom_controls =
+            uses_custom_window_controls(cfg!(windows), cfg!(target_os = "macos"), client_decorations);
+        let control_buttons = window_control_buttons(
+            show_custom_controls,
+            self.window_maximized,
+            capabilities.minimize,
+            capabilities.maximize,
+        );
+        let mut bar = div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .h(px(38.))
+            .pl(px(if cfg!(target_os = "macos") { 80. } else { 12. }))
+            .pr(px(8.))
+            .bg(colors.sidebar)
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                self.titlebar_drag_region(drag_id, client_decorations)
+                    .flex_1()
+                    .h(px(38.))
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(22.))
+                            .rounded(px(6.))
+                            .bg(colors.accent)
+                            .child(icon(icon_name, 13., colors.on_accent)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text)
+                            .child(title),
+                    ),
+            );
+        if let Some(action) = action {
+            bar = bar.child(action);
+        }
+        if !control_buttons.is_empty() {
+            let mut controls = div().flex().items_center().gap(px(2.));
+            for control in control_buttons {
+                controls = controls.child(self.titlebar_control_button(control, &colors, cx));
+            }
+            bar = bar.child(controls);
+        }
+        bar
+    }
+
+    pub fn render_mini_title_bar(&self, window: &gpui::Window, cx: &mut gpui::Context<Self>) -> Stateful<Div> {
+        let colors = self.colors();
+        let exit = div()
+            .id("mini-exit")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .h(px(26.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(colors.muted)
+            .hover(move |s| s.bg(colors.hover))
+            .aria_label("退出迷你播放器")
+            .child(icon("chevron-down", 13., colors.muted))
+            .child("退出迷你")
+            .on_click(cx.listener(|this, _, window, cx| this.exit_mini(window, cx)));
+        self.compact_title_bar(
+            "mini-titlebar",
+            "mini-titlebar-drag",
+            "TuneUnseal",
+            "music",
+            window,
+            Some(exit),
+            cx,
+        )
+    }
+
+    pub fn render_immersive_title_bar(&self, window: &gpui::Window, cx: &mut gpui::Context<Self>) -> Stateful<Div> {
+        self.compact_title_bar(
+            "immersive-titlebar",
+            "immersive-titlebar-drag",
+            "沉浸歌词",
+            "lyrics",
+            window,
+            None,
+            cx,
+        )
+    }
+
     pub fn render_top_bar(&self, window: &gpui::Window, cx: &mut gpui::Context<Self>) -> Div {
         let colors = self.colors();
         let can_back = self.nav_pos > 0;

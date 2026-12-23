@@ -293,6 +293,264 @@ pub fn remote_queue_item(source_id: &str, source_name: &str, track: &SourceTrack
     }
 }
 
+// ------------------------------------------------------------------ immersive playback modes
+
+/// Compact mini-player window size in logical pixels.
+pub const MINI_WINDOW_WIDTH: f32 = 480.0;
+pub const MINI_WINDOW_HEIGHT: f32 = 220.0;
+/// Minimum size enforced while the compact mini-player layout is active.
+pub const MINI_MIN_WIDTH: f32 = 420.0;
+pub const MINI_MIN_HEIGHT: f32 = 200.0;
+/// Minimum size for the full layout (normal and immersive lyrics views).
+pub const FULL_MIN_WIDTH: f32 = 1100.0;
+pub const FULL_MIN_HEIGHT: f32 = 700.0;
+
+/// Window presentation mode owned by the application. Not persisted to settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiMode {
+    Normal,
+    Mini,
+    ImmersiveLyrics,
+}
+
+/// Logical window rectangle captured before entering the mini player.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl WindowRect {
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self { x, y, width, height }
+    }
+}
+
+/// Full-layout window state remembered while the mini player is active.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SavedFullWindow {
+    pub bounds: WindowRect,
+    pub maximized: bool,
+}
+
+/// View/drawer state restored when leaving the immersive lyrics page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImmersiveReturn {
+    pub view: View,
+    pub drawer: Option<DrawerTab>,
+}
+
+/// Result of a mode transition: the window/view adjustments the caller must apply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModeChange {
+    pub mode_changed: bool,
+    pub mode: UiMode,
+    /// Set when entering mini: full-layout state saved for later restore.
+    pub saved_for_mini: Option<SavedFullWindow>,
+    /// Set when leaving mini (exit mini or enter immersive lyrics from mini).
+    pub restore_window: Option<SavedFullWindow>,
+    /// Set when exiting immersive lyrics: previous view and drawer state.
+    pub restore_view: Option<ImmersiveReturn>,
+}
+
+impl ModeChange {
+    fn noop(mode: UiMode) -> Self {
+        Self {
+            mode_changed: false,
+            mode,
+            saved_for_mini: None,
+            restore_window: None,
+            restore_view: None,
+        }
+    }
+}
+
+/// Pure state machine for mini-player / immersive-lyrics mode transitions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModeState {
+    mode: UiMode,
+    saved_full_window: Option<SavedFullWindow>,
+    immersive_return: Option<ImmersiveReturn>,
+}
+
+impl Default for ModeState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModeState {
+    pub fn new() -> Self {
+        Self {
+            mode: UiMode::Normal,
+            saved_full_window: None,
+            immersive_return: None,
+        }
+    }
+
+    pub fn mode(&self) -> UiMode {
+        self.mode
+    }
+
+    #[cfg(test)]
+    pub fn saved_full_window(&self) -> Option<SavedFullWindow> {
+        self.saved_full_window
+    }
+
+    #[cfg(test)]
+    pub fn immersive_return(&self) -> Option<&ImmersiveReturn> {
+        self.immersive_return.as_ref()
+    }
+
+    pub fn enter_mini(&mut self, current: SavedFullWindow) -> ModeChange {
+        if self.mode == UiMode::Mini {
+            return ModeChange::noop(self.mode);
+        }
+        // Entering mini from immersive lyrics cancels immersive mode; the
+        // underlying view/drawer already stay untouched.
+        self.immersive_return = None;
+        self.saved_full_window = Some(current);
+        self.mode = UiMode::Mini;
+        ModeChange {
+            mode_changed: true,
+            mode: UiMode::Mini,
+            saved_for_mini: Some(current),
+            restore_window: None,
+            restore_view: None,
+        }
+    }
+
+    pub fn exit_mini(&mut self) -> ModeChange {
+        if self.mode != UiMode::Mini {
+            return ModeChange::noop(self.mode);
+        }
+        let saved = self.saved_full_window.take();
+        self.mode = UiMode::Normal;
+        ModeChange {
+            mode_changed: true,
+            mode: UiMode::Normal,
+            saved_for_mini: None,
+            restore_window: saved,
+            restore_view: None,
+        }
+    }
+
+    pub fn enter_immersive(&mut self, view: View, drawer: Option<DrawerTab>) -> ModeChange {
+        if self.mode == UiMode::ImmersiveLyrics {
+            return ModeChange::noop(self.mode);
+        }
+        let restore_window = if self.mode == UiMode::Mini {
+            self.saved_full_window.take()
+        } else {
+            None
+        };
+        self.immersive_return = Some(ImmersiveReturn { view, drawer });
+        self.mode = UiMode::ImmersiveLyrics;
+        ModeChange {
+            mode_changed: true,
+            mode: UiMode::ImmersiveLyrics,
+            saved_for_mini: None,
+            restore_window,
+            restore_view: None,
+        }
+    }
+
+    pub fn exit_immersive(&mut self) -> ModeChange {
+        if self.mode != UiMode::ImmersiveLyrics {
+            return ModeChange::noop(self.mode);
+        }
+        let restore_view = self.immersive_return.take();
+        self.mode = UiMode::Normal;
+        ModeChange {
+            mode_changed: true,
+            mode: UiMode::Normal,
+            saved_for_mini: None,
+            restore_window: None,
+            restore_view,
+        }
+    }
+}
+
+/// Minimum window size for the active presentation mode. `full_min` is the
+/// full-layout minimum already clamped to the primary display by startup.
+pub fn mode_min_size(mode: UiMode, full_min: (f32, f32)) -> (f32, f32) {
+    match mode {
+        UiMode::Mini => (MINI_MIN_WIDTH, MINI_MIN_HEIGHT),
+        UiMode::Normal | UiMode::ImmersiveLyrics => (full_min.0, full_min.1),
+    }
+}
+
+/// Clamp a requested window size to the minimum of the active mode.
+pub fn clamp_window_size_to_mode(
+    mode: UiMode,
+    width: f32,
+    height: f32,
+    full_min: (f32, f32),
+) -> (f32, f32) {
+    let (min_w, min_h) = mode_min_size(mode, full_min);
+    (width.max(min_w), height.max(min_h))
+}
+
+/// Whether the current size falls below the active mode's minimum.
+pub fn window_needs_mode_clamp(
+    mode: UiMode,
+    width: f32,
+    height: f32,
+    full_min: (f32, f32),
+) -> bool {
+    let (min_w, min_h) = mode_min_size(mode, full_min);
+    width + 0.5 < min_w || height + 0.5 < min_h
+}
+
+/// Visual emphasis of a lyric line in the full-window immersive lyrics page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LyricLineEmphasis {
+    Active,
+    Adjacent,
+    Distant,
+}
+
+pub fn lyric_line_emphasis(index: usize, active: Option<usize>) -> LyricLineEmphasis {
+    match active {
+        Some(active) if index == active => LyricLineEmphasis::Active,
+        Some(active) if index.abs_diff(active) == 1 => LyricLineEmphasis::Adjacent,
+        _ => LyricLineEmphasis::Distant,
+    }
+}
+
+pub fn lyric_line_font_size(emphasis: LyricLineEmphasis) -> f32 {
+    match emphasis {
+        LyricLineEmphasis::Active => 34.0,
+        LyricLineEmphasis::Adjacent => 22.0,
+        LyricLineEmphasis::Distant => 20.0,
+    }
+}
+
+/// Playback target (ms) that makes the lyric line at `timestamp_ms` the active
+/// line under `offset_ms`. Positive offsets delay lyrics, so the lookup in
+/// `Lyrics::active_line_at_with_offset` subtracts the offset from playback
+/// position and the seek target must add it. Clamped to non-negative.
+pub fn lyric_seek_target(timestamp_ms: u64, offset_ms: i64) -> u64 {
+    (timestamp_ms as i128 + offset_ms as i128).clamp(0, u64::MAX as i128) as u64
+}
+
+/// Vertical scroll offset (negative when scrolled down) that centers an item.
+pub fn lyric_center_scroll_offset(viewport_center_y: f32, item_center_y: f32) -> f32 {
+    if !viewport_center_y.is_finite() || !item_center_y.is_finite() {
+        return 0.0;
+    }
+    viewport_center_y - item_center_y
+}
+
+/// Clamp a scroll offset into the valid `[-max_scroll, 0]` range.
+pub fn clamp_scroll_offset_y(offset_y: f32, max_scroll: f32) -> f32 {
+    let max_scroll = if max_scroll.is_finite() { max_scroll.max(0.0) } else { 0.0 };
+    let offset_y = if offset_y.is_finite() { offset_y } else { 0.0 };
+    offset_y.clamp(-max_scroll, 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,5 +670,186 @@ mod tests {
             resolve_window_close(false, false, true),
             WindowCloseAction::CloseWindow
         );
+    }
+
+    fn saved_window(width: f32, height: f32, maximized: bool) -> SavedFullWindow {
+        SavedFullWindow {
+            bounds: WindowRect::new(120.0, 80.0, width, height),
+            maximized,
+        }
+    }
+
+    #[test]
+    fn mini_mode_saves_and_restores_full_window() {
+        let mut state = ModeState::new();
+        let full = saved_window(1280.0, 820.0, true);
+
+        let enter = state.enter_mini(full);
+        assert!(enter.mode_changed);
+        assert_eq!(enter.mode, UiMode::Mini);
+        assert_eq!(enter.saved_for_mini, Some(full));
+        assert_eq!(enter.restore_window, None);
+        assert_eq!(state.mode(), UiMode::Mini);
+        assert_eq!(state.saved_full_window(), Some(full));
+
+        // Re-entering mini is a no-op.
+        let again = state.enter_mini(saved_window(480.0, 220.0, false));
+        assert!(!again.mode_changed);
+        assert_eq!(state.saved_full_window(), Some(full));
+
+        let exit = state.exit_mini();
+        assert!(exit.mode_changed);
+        assert_eq!(exit.mode, UiMode::Normal);
+        assert_eq!(exit.restore_window, Some(full));
+        assert_eq!(state.mode(), UiMode::Normal);
+        assert_eq!(state.saved_full_window(), None);
+
+        let exit_again = state.exit_mini();
+        assert!(!exit_again.mode_changed);
+        assert_eq!(exit_again.restore_window, None);
+    }
+
+    #[test]
+    fn immersive_mode_restores_view_and_drawer() {
+        let mut state = ModeState::new();
+        let enter = state.enter_immersive(View::Library, Some(DrawerTab::Lyrics));
+        assert!(enter.mode_changed);
+        assert_eq!(enter.mode, UiMode::ImmersiveLyrics);
+        assert_eq!(enter.restore_window, None);
+        assert_eq!(enter.restore_view, None);
+        assert_eq!(
+            state.immersive_return(),
+            Some(&ImmersiveReturn {
+                view: View::Library,
+                drawer: Some(DrawerTab::Lyrics),
+            })
+        );
+
+        // Entering immersive twice is a no-op and keeps the original return state.
+        let again = state.enter_immersive(View::Settings, None);
+        assert!(!again.mode_changed);
+        assert_eq!(
+            state.immersive_return().map(|r| r.view.clone()),
+            Some(View::Library)
+        );
+
+        let exit = state.exit_immersive();
+        assert!(exit.mode_changed);
+        assert_eq!(exit.mode, UiMode::Normal);
+        assert_eq!(
+            exit.restore_view,
+            Some(ImmersiveReturn {
+                view: View::Library,
+                drawer: Some(DrawerTab::Lyrics),
+            })
+        );
+        assert_eq!(state.mode(), UiMode::Normal);
+        assert_eq!(state.immersive_return(), None);
+    }
+
+    #[test]
+    fn entering_immersive_from_mini_restores_full_window() {
+        let mut state = ModeState::new();
+        let full = saved_window(1280.0, 820.0, false);
+        state.enter_mini(full);
+
+        let enter = state.enter_immersive(View::Home, Some(DrawerTab::Lyrics));
+        assert!(enter.mode_changed);
+        assert_eq!(enter.mode, UiMode::ImmersiveLyrics);
+        assert_eq!(enter.restore_window, Some(full));
+        assert_eq!(enter.saved_for_mini, None);
+        assert_eq!(state.mode(), UiMode::ImmersiveLyrics);
+        assert_eq!(state.saved_full_window(), None);
+
+        let exit = state.exit_immersive();
+        assert_eq!(exit.restore_window, None);
+        assert_eq!(
+            exit.restore_view,
+            Some(ImmersiveReturn {
+                view: View::Home,
+                drawer: Some(DrawerTab::Lyrics),
+            })
+        );
+    }
+
+    #[test]
+    fn entering_mini_from_immersive_switches_modes() {
+        let mut state = ModeState::new();
+        state.enter_immersive(View::Favorites, None);
+        let full = saved_window(1400.0, 900.0, true);
+
+        let enter = state.enter_mini(full);
+        assert!(enter.mode_changed);
+        assert_eq!(enter.mode, UiMode::Mini);
+        assert_eq!(enter.saved_for_mini, Some(full));
+        assert_eq!(state.mode(), UiMode::Mini);
+        assert_eq!(state.immersive_return(), None);
+
+        let exit = state.exit_mini();
+        assert_eq!(exit.restore_window, Some(full));
+        assert_eq!(exit.restore_view, None);
+    }
+
+    #[test]
+    fn mode_specific_minimum_window_sizes() {
+        let full_min = (FULL_MIN_WIDTH, FULL_MIN_HEIGHT);
+        assert_eq!(mode_min_size(UiMode::Normal, full_min), (1100.0, 700.0));
+        assert_eq!(mode_min_size(UiMode::ImmersiveLyrics, full_min), (1100.0, 700.0));
+        assert_eq!(mode_min_size(UiMode::Mini, full_min), (420.0, 200.0));
+
+        assert_eq!(clamp_window_size_to_mode(UiMode::Mini, 480.0, 220.0, full_min), (480.0, 220.0));
+        assert_eq!(clamp_window_size_to_mode(UiMode::Mini, 300.0, 120.0, full_min), (420.0, 200.0));
+        assert_eq!(clamp_window_size_to_mode(UiMode::Normal, 480.0, 220.0, full_min), (1100.0, 700.0));
+        assert_eq!(
+            clamp_window_size_to_mode(UiMode::ImmersiveLyrics, 900.0, 680.0, full_min),
+            (1100.0, 700.0)
+        );
+        assert!(window_needs_mode_clamp(UiMode::Normal, 1099.0, 700.0, full_min));
+        assert!(!window_needs_mode_clamp(UiMode::Normal, 1100.0, 700.0, full_min));
+        assert!(!window_needs_mode_clamp(UiMode::Mini, 480.0, 220.0, full_min));
+        assert!(window_needs_mode_clamp(UiMode::Mini, 419.0, 220.0, full_min));
+    }
+
+    #[test]
+    fn lyric_seek_target_applies_offset_and_clamps() {
+        assert_eq!(lyric_seek_target(5_000, 0), 5_000);
+        assert_eq!(lyric_seek_target(5_000, 500), 5_500);
+        assert_eq!(lyric_seek_target(5_000, -1_000), 4_000);
+        assert_eq!(lyric_seek_target(200, -500), 0);
+        assert_eq!(lyric_seek_target(0, -10_000), 0);
+    }
+
+    #[test]
+    fn lyric_seek_target_matches_offset_lookup() {
+        let lyrics = tuneunseal_core::lyrics::Lyrics::parse("[00:01.00]A\n[00:03.00]B\n[00:05.00]C");
+        for offset in [-1_000i64, -500, 0, 500, 1_000] {
+            for (index, timestamp) in [1_000u64, 3_000, 5_000].into_iter().enumerate() {
+                let target = lyric_seek_target(timestamp, offset);
+                assert_eq!(
+                    lyrics.active_line_at_with_offset(target, offset),
+                    Some(index),
+                    "offset={offset} timestamp={timestamp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn immersive_lyric_helpers_emphasize_active_and_adjacent_lines() {
+        assert_eq!(lyric_line_emphasis(3, Some(3)), LyricLineEmphasis::Active);
+        assert_eq!(lyric_line_emphasis(2, Some(3)), LyricLineEmphasis::Adjacent);
+        assert_eq!(lyric_line_emphasis(4, Some(3)), LyricLineEmphasis::Adjacent);
+        assert_eq!(lyric_line_emphasis(0, Some(3)), LyricLineEmphasis::Distant);
+        assert_eq!(lyric_line_emphasis(3, None), LyricLineEmphasis::Distant);
+        assert!(lyric_line_font_size(LyricLineEmphasis::Active) > lyric_line_font_size(LyricLineEmphasis::Adjacent));
+        assert!(lyric_line_font_size(LyricLineEmphasis::Adjacent) > lyric_line_font_size(LyricLineEmphasis::Distant));
+
+        assert_eq!(lyric_center_scroll_offset(300.0, 420.0), -120.0);
+        assert_eq!(lyric_center_scroll_offset(300.0, 180.0), 120.0);
+        assert_eq!(lyric_center_scroll_offset(f32::NAN, 180.0), 0.0);
+        assert_eq!(clamp_scroll_offset_y(-500.0, 400.0), -400.0);
+        assert_eq!(clamp_scroll_offset_y(30.0, 400.0), 0.0);
+        assert_eq!(clamp_scroll_offset_y(-120.0, 400.0), -120.0);
+        assert_eq!(clamp_scroll_offset_y(-120.0, f32::NAN), 0.0);
     }
 }

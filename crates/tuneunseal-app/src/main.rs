@@ -16,6 +16,7 @@ use gpui::{
     point, prelude::*, px, size, App, Bounds, Pixels, QuitMode, Size, TitlebarOptions, WindowBounds,
     WindowDecorations, WindowOptions,
 };
+use state::{FULL_MIN_HEIGHT, FULL_MIN_WIDTH};
 use tuneunseal_core::APP_VERSION;
 
 #[cfg(windows)]
@@ -56,7 +57,7 @@ fn system_scale_factor() -> f32 {
 /// the primary display's visible area so the window stays on screen at any DPI.
 fn window_geometry(cx: &App) -> (Bounds<Pixels>, Size<Pixels>) {
     let preferred = (1280.0_f32, 820.0_f32);
-    let minimum = (1100.0_f32, 700.0_f32);
+    let minimum = (FULL_MIN_WIDTH, FULL_MIN_HEIGHT);
     let work = cx.primary_display().map(|display| {
         let bounds = display.visible_bounds();
         let mut x = f32::from(bounds.origin.x);
@@ -136,7 +137,10 @@ fn run_gui() {
             let (bounds, min_size) = window_geometry(cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(min_size),
+                // The minimum size depends on the active presentation mode
+                // (mini player vs. full layout) and is enforced by TuneUnsealApp
+                // from its window bounds observer.
+                window_min_size: None,
                 titlebar: Some(TitlebarOptions {
                     title: Some("TuneUnseal".into()),
                     appears_transparent: true,
@@ -146,8 +150,8 @@ fn run_gui() {
                 window_decorations: Some(WindowDecorations::Client),
                 ..Default::default()
             };
-            cx.open_window(options, |window, cx| {
-                cx.new(|cx| TuneUnsealApp::new(cx, window))
+            cx.open_window(options, move |window, cx| {
+                cx.new(|cx| TuneUnsealApp::new(cx, window, min_size))
             })
             .detach_and_log_err(cx);
             cx.activate(true);
