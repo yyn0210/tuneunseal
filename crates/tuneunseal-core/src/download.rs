@@ -363,18 +363,45 @@ impl Drop for TempFileGuard {
 
 /// Atomically publish `from` under `to` only when `to` does not already exist.
 ///
-/// A hard link is created first on every platform: both Unix `link(2)` and
+/// A hard link is attempted first on every platform: both Unix `link(2)` and
 /// Windows `CreateHardLinkW` fail when the destination exists instead of
 /// replacing it, so the final name appears atomically with complete content.
-/// Removing the temporary source afterwards is best-effort: once the hard link
-/// exists the download is published and cleanup failure must not turn it into
-/// an error. Returns whether the temporary source was removed.
+/// Filesystems without hard-link support (exFAT/FAT32 removable volumes, some
+/// network shares) return an error other than `AlreadyExists`; in that case
+/// publication falls back to exclusively creating `to` (`create_new`) and
+/// copying the already validated bytes into it. The exclusive create still
+/// guarantees existing files are never overwritten and concurrent publishers
+/// have exactly one winner, and a failed copy removes the partially written
+/// destination it created. Removing the temporary source afterwards is
+/// best-effort in both modes: once the download is published, cleanup failure
+/// must not turn it into an error. Returns whether the temporary source was
+/// removed.
 fn publish_no_overwrite_with(
     from: &Path,
     to: &Path,
     remove_source: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
-    fs::hard_link(from, to)?;
+    publish_no_overwrite_with_ops(
+        from,
+        to,
+        |from, to| fs::hard_link(from, to),
+        |from, to| publish_via_exclusive_create(from, to),
+        remove_source,
+    )
+}
+
+fn publish_no_overwrite_with_ops(
+    from: &Path,
+    to: &Path,
+    hard_link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    fallback: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    remove_source: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    match hard_link(from, to) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Err(err),
+        Err(_) => fallback(from, to)?,
+    }
     Ok(remove_source(from).is_ok())
 }
 
@@ -382,17 +409,46 @@ fn publish_no_overwrite(from: &Path, to: &Path) -> std::io::Result<bool> {
     publish_no_overwrite_with(from, to, |path| fs::remove_file(path))
 }
 
-fn commit_temp_file(
+fn publish_via_exclusive_create(from: &Path, to: &Path) -> std::io::Result<()> {
+    publish_via_exclusive_create_with(from, to, |source, dest| {
+        std::io::copy(source, dest).map(|_| ())
+    })
+}
+
+fn publish_via_exclusive_create_with(
+    from: &Path,
+    to: &Path,
+    copy: impl FnOnce(&mut File, &mut File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut dest = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    let result = (|| {
+        copy(&mut source, &mut dest)?;
+        dest.flush()
+    })();
+    drop(dest);
+    drop(source);
+    if result.is_err() {
+        let _ = fs::remove_file(to);
+    }
+    result
+}
+
+fn commit_temp_file_with(
     part: &Path,
     dir: &Path,
     stem: &str,
     ext: &str,
+    publish: impl Fn(&Path, &Path) -> std::io::Result<bool>,
 ) -> Result<(PathBuf, bool), CoreError> {
     let mut last_err: Option<String> = None;
     for attempt in 0..8 {
         let reservation = reserve_unique_path(dir, stem, ext)?;
         let final_path = reservation.path().to_path_buf();
-        match publish_no_overwrite(part, &final_path) {
+        match publish(part, &final_path) {
             Ok(temp_removed) => return Ok((final_path, temp_removed)),
             Err(err) => {
                 let target_exists = final_path.exists();
@@ -416,13 +472,25 @@ fn commit_temp_file(
 /// the final file path.
 ///
 /// The stream is written to a temporary `.part` file (never using the final
-/// audio extension) and atomically renamed only after complete validation.
-/// Existing files are never overwritten: colliding names get ` (1)`, ` (2)`...
-/// suffixes, reserved atomically for concurrent downloads.
+/// audio extension) and published only after complete validation (hard link
+/// where supported, exclusive-create copy fallback otherwise). Existing files
+/// are never overwritten: colliding names get ` (1)`, ` (2)`... suffixes,
+/// reserved atomically for concurrent downloads.
 pub fn download_online_track(
     track: &OnlineTrack,
     download_dir: &Path,
     config: &OnlineConfig,
+) -> Result<PathBuf, CoreError> {
+    download_online_track_with_publisher(track, download_dir, config, |from, to| {
+        publish_no_overwrite(from, to)
+    })
+}
+
+fn download_online_track_with_publisher(
+    track: &OnlineTrack,
+    download_dir: &Path,
+    config: &OnlineConfig,
+    publish: impl Fn(&Path, &Path) -> std::io::Result<bool>,
 ) -> Result<PathBuf, CoreError> {
     let source_id = track.source_id.as_str();
     if !online::online_source_exists(source_id) {
@@ -539,7 +607,7 @@ pub fn download_online_track(
         ));
     }
     let (final_path, temp_removed) =
-        commit_temp_file(&part_path, download_dir, &stem, &ext)?;
+        commit_temp_file_with(&part_path, download_dir, &stem, &ext, publish)?;
     if temp_removed {
         temp_guard.disarm();
     }
@@ -809,6 +877,146 @@ mod tests {
         assert!(!temp_removed);
         assert_eq!(fs::read(&target).unwrap(), b"payload");
         assert_eq!(fs::read(&temp).unwrap(), b"payload");
+    }
+
+    fn unsupported_hard_link(_from: &Path, _to: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "simulated filesystem without hard links",
+        ))
+    }
+
+    fn fallback_publish(from: &Path, to: &Path) -> std::io::Result<bool> {
+        publish_no_overwrite_with_ops(
+            from,
+            to,
+            |from, to| unsupported_hard_link(from, to),
+            |from, to| publish_via_exclusive_create(from, to),
+            |path| fs::remove_file(path),
+        )
+    }
+
+    #[test]
+    fn fallback_publish_without_hard_links_never_overwrites_and_cleans_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(".tuneunseal-fallback.part");
+        let target = dir.path().join("fallback.mp3");
+        fs::write(&temp, b"new-audio").unwrap();
+
+        let temp_removed = fallback_publish(&temp, &target).unwrap();
+        assert!(temp_removed);
+        assert_eq!(fs::read(&target).unwrap(), b"new-audio");
+        assert!(!temp.exists());
+
+        // Existing destination is preserved and the temp source survives for retry.
+        fs::write(&temp, b"replacement").unwrap();
+        let err = fallback_publish(&temp, &target).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), b"new-audio");
+        assert_eq!(fs::read(&temp).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn fallback_copy_failure_removes_partially_created_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(".tuneunseal-fail.part");
+        let target = dir.path().join("partial.mp3");
+        fs::write(&temp, b"payload").unwrap();
+
+        let err = publish_via_exclusive_create_with(&temp, &target, |source, dest| {
+            let mut buffer = [0u8; 3];
+            let read = source.read(&mut buffer)?;
+            dest.write_all(&buffer[..read])?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "simulated copy failure",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(!target.exists());
+        assert_eq!(fs::read(&temp).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn concurrent_fallback_publish_to_same_target_keeps_exactly_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("fallback-race.mp3");
+        let sources = [
+            dir.path().join(".tuneunseal-a.part"),
+            dir.path().join(".tuneunseal-b.part"),
+        ];
+        fs::write(&sources[0], b"aaaa").unwrap();
+        fs::write(&sources[1], b"bbbb").unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles = sources.clone().map(|source| {
+            let target = target.clone();
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                fallback_publish(&source, &target)
+            })
+        });
+
+        let mut successes = 0;
+        let mut exists_failures = 0;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(_) => successes += 1,
+                Err(err) => {
+                    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+                    exists_failures += 1;
+                }
+            }
+        }
+        assert_eq!(successes, 1);
+        assert_eq!(exists_failures, 1);
+        let content = fs::read(&target).unwrap();
+        assert!(content == b"aaaa" || content == b"bbbb");
+        let remaining = sources.iter().filter(|path| path.exists()).count();
+        assert_eq!(remaining, 1);
+    }
+
+    #[test]
+    fn fallback_download_pipeline_preserves_existing_and_cleans_temp_on_failure() {
+        let server = MockServer::start();
+        let body = audio_body(11, online::MIN_DOWNLOADED_BYTES as usize + 256);
+        server.add("/fallback.mp3", resp(200, "audio/mpeg", body.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let track = track("兼容盘", "歌手", "mp3", Some(server.url("/fallback.mp3")));
+        let existing = dir.path().join("兼容盘 - 歌手.mp3");
+        fs::write(&existing, b"original").unwrap();
+
+        let path = download_online_track_with_publisher(
+            &track,
+            dir.path(),
+            &test_config(),
+            |from, to| fallback_publish(from, to),
+        )
+        .unwrap();
+        assert_eq!(path, dir.path().join("兼容盘 - 歌手 (1).mp3"));
+        assert_eq!(fs::read(&existing).unwrap(), b"original");
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert_no_part_files(dir.path());
+
+        // When fallback publication fails, the temp .part file is cleaned up.
+        let fail_dir = tempfile::tempdir().unwrap();
+        let fail_publish = |_: &Path, _: &Path| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated publish failure",
+            ))
+        };
+        let err = download_online_track_with_publisher(
+            &track,
+            fail_dir.path(),
+            &test_config(),
+            fail_publish,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("保存下载文件失败"), "{err}");
+        assert_no_part_files(fail_dir.path());
+        assert_eq!(fs::read_dir(fail_dir.path()).unwrap().count(), 0);
     }
 
     #[test]
