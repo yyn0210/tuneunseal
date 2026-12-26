@@ -5,7 +5,7 @@ use crate::model::{
     SOURCE_NAME_MAX_LEN, SOURCE_SCHEMA,
 };
 use crate::{http_client, read_limited, CoreError};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -354,7 +354,7 @@ pub fn resolve_stream_url(manifest: &SourceManifest, track: &SourceTrack) -> Res
     }
 }
 
-fn fnv1a64(parts: &[&str]) -> u64 {
+pub(crate) fn fnv1a64(parts: &[&str]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
         for byte in part.as_bytes() {
@@ -407,7 +407,7 @@ fn guess_extension(url: &str, content_type: Option<&str>) -> String {
     "mp3".into()
 }
 
-fn find_cached_file(dir: &Path, hash: &str) -> Option<PathBuf> {
+pub(crate) fn find_cached_file(dir: &Path, hash: &str) -> Option<PathBuf> {
     let prefix = format!("{hash}.");
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
@@ -428,7 +428,7 @@ fn find_cached_file(dir: &Path, hash: &str) -> Option<PathBuf> {
 /// Stream a response into `<dir>/<hash>.<ext>` enforcing `max_bytes`. On any failure the
 /// temporary `.part` file is removed and no cache entry is created.
 #[allow(clippy::too_many_arguments)]
-fn download_to_cache_with_limit(
+pub(crate) fn download_to_cache_with_limit(
     client: &reqwest::blocking::Client,
     stream_url: &str,
     headers: HeaderMap,
@@ -446,6 +446,19 @@ fn download_to_cache_with_limit(
             "获取音频失败：HTTP {}",
             response.status().as_u16()
         )));
+    }
+    if let Some(declared) = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+    {
+        if declared > max_bytes {
+            return Err(CoreError::InvalidInput(format!(
+                "音频超过大小上限（{} 字节）",
+                max_bytes
+            )));
+        }
     }
     let content_type = response
         .headers()
@@ -709,6 +722,25 @@ mod tests {
         let server = MockServer::start();
         let url = server.url("/a.mp3");
         server.add("/a.mp3", resp(200, "audio/mpeg", vec![b'a'; 2048]));
+        let client = http_client(Duration::from_secs(5), Duration::from_secs(10)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let err = download_to_cache_with_limit(&client, &url, HeaderMap::new(), dir.path(), "hash", 1024)
+            .unwrap_err();
+        assert!(err.to_string().contains("大小上限"), "{err}");
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(names.is_empty(), "leftover files: {names:?}");
+    }
+
+    #[test]
+    fn download_limit_prechecks_content_length() {
+        let server = MockServer::start();
+        let url = server.url("/big.mp3");
+        // Tiny body with an oversized declared length: only the header precheck
+        // can reject this with the size-limit error before streaming.
+        server.add(
+            "/big.mp3",
+            resp(200, "audio/mpeg", b"x".to_vec()).with_content_length(4096),
+        );
         let client = http_client(Duration::from_secs(5), Duration::from_secs(10)).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let err = download_to_cache_with_limit(&client, &url, HeaderMap::new(), dir.path(), "hash", 1024)

@@ -1,0 +1,5 @@
+{
+  "online_sources": ["kuwo", "netease", "kugou", "qq", "yinyueku"],
+  "online_sources_set": true,
+  "online_limit": 20
+}

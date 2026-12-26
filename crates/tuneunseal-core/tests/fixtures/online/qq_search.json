@@ -1,0 +1,36 @@
+{
+  "music.search.SearchCgiService.DoSearchForQQMusicMobile": {
+    "module": "music.search.SearchCgiService",
+    "method": "DoSearchForQQMusicMobile",
+    "data": {
+      "body": {
+        "item_song": [
+          {
+            "mid": "0039MnYb0qxYhV",
+            "name": "晴天",
+            "singer": [{ "name": "周杰伦" }],
+            "album": { "name": "叶惠美", "mid": "ALB001" },
+            "interval": 269,
+            "pay": { "pay_down": 0 },
+            "file": {
+              "size_flac": 0,
+              "size_ape": 0,
+              "size_320mp3": 9000000,
+              "size_192ogg": 0,
+              "size_128mp3": 4000000
+            }
+          },
+          {
+            "mid": "PAIDMID",
+            "name": "付费曲",
+            "singer": [{ "name": "甲" }],
+            "album": { "name": "乙", "mid": "" },
+            "interval": 200,
+            "pay": { "pay_down": 1 },
+            "file": { "size_128mp3": 4000000 }
+          }
+        ]
+      }
+    }
+  }
+}

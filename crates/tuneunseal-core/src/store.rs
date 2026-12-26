@@ -348,6 +348,79 @@ mod tests {
     }
 
     #[test]
+    fn online_settings_persist_selection_limit_and_legacy_defaults() {
+        let (_dir, store) = store();
+        let defaults = Settings::default();
+        assert!(!defaults.online_sources_set);
+        assert!(defaults.online_sources.is_empty());
+        assert_eq!(defaults.online_limit, crate::online::ONLINE_LIMIT_DEFAULT);
+        assert_eq!(defaults.online_selected_sources(), crate::online::online_source_ids());
+
+        // Legacy settings.json without the new fields loads defaults.
+        fs::write(
+            store.data_dir().join("settings.json"),
+            "{\"theme\":\"dark\",\"volume\":0.5}",
+        )
+        .unwrap();
+        let legacy = store.load_settings();
+        assert_eq!(legacy.volume, 0.5);
+        assert!(!legacy.online_sources_set);
+        assert_eq!(legacy.online_limit, 20);
+        assert_eq!(legacy.online_selected_sources().len(), 5);
+
+        // Selecting a subset marks it as explicitly set, keeps registry order.
+        let mut settings = Settings::default();
+        settings.set_online_selected_sources(&[
+            "qq".into(),
+            "kuwo".into(),
+            "unknown".into(),
+            "kuwo".into(),
+        ]);
+        assert!(settings.online_sources_set);
+        assert_eq!(settings.online_sources, vec!["kuwo".to_string(), "qq".to_string()]);
+        settings.set_online_limit(33);
+        store.save_settings(&settings).unwrap();
+        let loaded = store.load_settings();
+        assert!(loaded.online_sources_set);
+        assert_eq!(loaded.online_selected_sources(), vec!["kuwo".to_string(), "qq".to_string()]);
+        assert_eq!(loaded.online_limit, 33);
+
+        // Toggling everything off must persist as an explicit empty selection.
+        settings.toggle_online_source("kuwo", false);
+        settings.toggle_online_source("qq", false);
+        assert!(settings.online_sources_set);
+        assert!(settings.online_sources.is_empty());
+        assert!(settings.online_selected_sources().is_empty());
+        store.save_settings(&settings).unwrap();
+        let loaded = store.load_settings();
+        assert!(loaded.online_sources_set, "all-unchecked must not fall back to defaults");
+        assert!(loaded.online_sources.is_empty());
+        assert!(loaded.online_selected_sources().is_empty());
+
+        // Re-checking one source after an explicit empty selection works.
+        let mut empty = loaded.clone();
+        empty.toggle_online_source("netease", true);
+        assert_eq!(empty.online_selected_sources(), vec!["netease".to_string()]);
+        assert_eq!(empty.online_sources, vec!["netease".to_string()]);
+
+        // Limit is clamped on save and load.
+        settings.set_online_limit(999);
+        assert_eq!(settings.online_limit, 50);
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.load_settings().online_limit, 50);
+        settings.set_online_limit(1);
+        assert_eq!(settings.online_limit, 5);
+        fs::write(
+            store.data_dir().join("settings.json"),
+            "{\"online_limit\":1,\"online_sources_set\":true,\"online_sources\":[\"kugou\"]}",
+        )
+        .unwrap();
+        let clamped = store.load_settings();
+        assert_eq!(clamped.online_limit, 5);
+        assert_eq!(clamped.online_selected_sources(), vec!["kugou".to_string()]);
+    }
+
+    #[test]
     fn corrupt_settings_are_backed_up_and_reset() {
         let (_dir, store) = store();
         fs::write(store.data_dir().join("settings.json"), "{ not valid json").unwrap();

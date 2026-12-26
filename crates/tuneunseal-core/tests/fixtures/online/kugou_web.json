@@ -1,0 +1,21 @@
+{
+  "data": {
+    "lists": [
+      {
+        "FileHash": "abc123",
+        "HQFileHash": "DEF456",
+        "SQFileHash": "GHI789",
+        "ResFileHash": "RES000",
+        "ResFileSize": 60000000,
+        "ResBitrate": 1500,
+        "Image": "http://imge.kugou.com/stdmusic/{size}/cover.jpg"
+      },
+      {
+        "FileHash": "paidhash",
+        "ResFileHash": "RESPAID",
+        "ResFileSize": 90000000,
+        "Image": "http://imge.kugou.com/stdmusic/{size}/paid.jpg"
+      }
+    ]
+  }
+}

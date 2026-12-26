@@ -1,0 +1,40 @@
+{
+  "abslist": [
+    {
+      "MUSICRID": "MUSIC_1001",
+      "SONGNAME": "晴天",
+      "ARTIST": "周杰伦",
+      "ALBUM": "叶惠美",
+      "DURATION": "269",
+      "MINFO": "level:ff,bitrate:320,format:mp3,size:7.73Mb;level:zp,bitrate:2000,format:flac,size:52.83Mb",
+      "web_albumpic_short": "120/s3s94/93/211513640.jpg"
+    },
+    {
+      "MUSICRID": "MUSIC_1002",
+      "SONGNAME": "青衣",
+      "ARTIST": "歌手",
+      "ALBUM": "专辑",
+      "DURATION": "200",
+      "MINFO": "level:h,bitrate:128,format:mp3,size:999.06Kb",
+      "web_albumpic_short": ""
+    },
+    {
+      "MUSICRID": "MUSIC_1003",
+      "SONGNAME": "无体积",
+      "ARTIST": "甲",
+      "ALBUM": "乙",
+      "DURATION": "180",
+      "MINFO": "level:zp,bitrate:2000,format:flac,size:zpMb",
+      "web_albumpic_short": ""
+    },
+    {
+      "MUSICRID": "",
+      "SONGNAME": "ignored",
+      "ARTIST": "",
+      "ALBUM": "",
+      "DURATION": "0",
+      "MINFO": ""
+    }
+  ],
+  "total": "4"
+}

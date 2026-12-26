@@ -1,0 +1,21 @@
+[
+  {
+    "id": "186016",
+    "name": "\u6674\u5929",
+    "artist": ["\u5468\u6770\u4f26"],
+    "album": "\u53f6\u60e0\u7f8e",
+    "pic_id": "p1",
+    "lyric_id": "l1",
+    "source": "netease",
+    "sign": "sig+/="
+  },
+  {
+    "id": "abc",
+    "name": "Blue Bird",
+    "artist": ["Ikimono Gakari", "Guest"],
+    "album": "Single",
+    "source": "tencent",
+    "sign": "xyz"
+  },
+  { "id": "", "name": "ignored", "source": "netease" }
+]

@@ -5,6 +5,7 @@ pub mod library;
 pub mod lyrics;
 pub mod m3u;
 pub mod model;
+pub mod online;
 pub mod playlist;
 pub mod queue;
 pub mod sources;
@@ -88,6 +89,22 @@ pub fn http_client(connect_timeout: Duration, total_timeout: Duration) -> Result
         .map_err(|e| CoreError::Network(format!("创建 HTTP 客户端失败：{e}")))
 }
 
+/// Build a blocking HTTP client that does not follow redirects (used to read
+/// `Location` from aggregate APIs without downloading the media body).
+pub fn http_client_no_redirect(
+    connect_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<reqwest::blocking::Client, CoreError> {
+    ensure_rustls_provider();
+    reqwest::blocking::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(total_timeout)
+        .user_agent(model::APP_USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| CoreError::Network(format!("创建 HTTP 客户端失败：{e}")))
+}
+
 /// Read a response body while enforcing a maximum size.
 pub fn read_limited<R: Read + ?Sized>(reader: &mut R, limit: u64) -> Result<Vec<u8>, CoreError> {
     let mut out = Vec::new();
@@ -124,6 +141,28 @@ pub(crate) mod test_support {
         pub status: u16,
         pub content_type: String,
         pub body: Vec<u8>,
+        pub headers: Vec<(String, String)>,
+        pub delay: Option<Duration>,
+        pub content_length: Option<usize>,
+    }
+
+    impl MockResponse {
+        pub fn with_header(mut self, name: &str, value: &str) -> Self {
+            self.headers.push((name.to_string(), value.to_string()));
+            self
+        }
+
+        pub fn with_delay(mut self, delay: Duration) -> Self {
+            self.delay = Some(delay);
+            self
+        }
+
+        /// Override the `Content-Length` response header without allocating a
+        /// body of that size (useful for HEAD probes of large media links).
+        pub fn with_content_length(mut self, len: usize) -> Self {
+            self.content_length = Some(len);
+            self
+        }
     }
 
     pub fn resp(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> MockResponse {
@@ -131,12 +170,17 @@ pub(crate) mod test_support {
             status,
             content_type: content_type.to_string(),
             body: body.into(),
+            headers: Vec::new(),
+            delay: None,
+            content_length: None,
         }
     }
 
     pub struct MockServer {
         base: String,
         routes: Arc<Mutex<HashMap<String, MockResponse>>>,
+        sequences: Arc<Mutex<HashMap<String, (Vec<MockResponse>, usize)>>>,
+        body_routes: Arc<Mutex<Vec<(String, String, MockResponse)>>>,
         requests: Arc<Mutex<Vec<String>>>,
         shutdown: Arc<AtomicBool>,
     }
@@ -148,18 +192,30 @@ pub(crate) mod test_support {
             let base = format!("http://{}", listener.local_addr().unwrap());
             let routes: Arc<Mutex<HashMap<String, MockResponse>>> =
                 Arc::new(Mutex::new(HashMap::new()));
+            let sequences: Arc<Mutex<HashMap<String, (Vec<MockResponse>, usize)>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let body_routes: Arc<Mutex<Vec<(String, String, MockResponse)>>> =
+                Arc::new(Mutex::new(Vec::new()));
             let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let shutdown = Arc::new(AtomicBool::new(false));
             let routes_c = routes.clone();
+            let sequences_c = sequences.clone();
+            let body_routes_c = body_routes.clone();
             let requests_c = requests.clone();
             let shutdown_c = shutdown.clone();
             thread::spawn(move || {
                 while !shutdown_c.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                            handle(&mut stream, &routes_c, &requests_c);
+                            let routes = routes_c.clone();
+                            let sequences = sequences_c.clone();
+                            let body_routes = body_routes_c.clone();
+                            let requests = requests_c.clone();
+                            thread::spawn(move || {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                                handle(&mut stream, &routes, &sequences, &body_routes, &requests);
+                            });
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
@@ -171,6 +227,8 @@ pub(crate) mod test_support {
             Self {
                 base,
                 routes,
+                sequences,
+                body_routes,
                 requests,
                 shutdown,
             }
@@ -184,11 +242,41 @@ pub(crate) mod test_support {
             format!("{}{}", self.base, path)
         }
 
+        /// Register a response for a request path (query string ignored).
         pub fn add(&self, path: &str, response: MockResponse) {
             self.routes
                 .lock()
                 .unwrap()
                 .insert(path.to_string(), response);
+        }
+
+        /// Register a response for an exact target (`/path?query`); takes
+        /// precedence over path-only routes.
+        pub fn add_target(&self, target: &str, response: MockResponse) {
+            self.routes
+                .lock()
+                .unwrap()
+                .insert(target.to_string(), response);
+        }
+
+        /// Register responses for consecutive requests to a request path; the
+        /// last response is reused once the sequence runs out.
+        pub fn add_sequence(&self, path: &str, responses: Vec<MockResponse>) {
+            self.sequences
+                .lock()
+                .unwrap()
+                .insert(path.to_string(), (responses, 0));
+        }
+
+        /// Register a response for requests whose path matches and whose request
+        /// body contains `needle` (useful for form/JSON POST endpoints that share
+        /// one URL for different operations).
+        pub fn add_body_route(&self, path: &str, needle: &str, response: MockResponse) {
+            self.body_routes.lock().unwrap().push((
+                path.to_string(),
+                needle.to_string(),
+                response,
+            ));
         }
 
         pub fn requests(&self) -> Vec<String> {
@@ -205,52 +293,136 @@ pub(crate) mod test_support {
     fn handle(
         stream: &mut TcpStream,
         routes: &Arc<Mutex<HashMap<String, MockResponse>>>,
+        sequences: &Arc<Mutex<HashMap<String, (Vec<MockResponse>, usize)>>>,
+        body_routes: &Arc<Mutex<Vec<(String, String, MockResponse)>>>,
         requests: &Arc<Mutex<Vec<String>>>,
     ) {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 2048];
+        let mut header_end: Option<usize> = None;
+        let mut need: usize = 0;
         loop {
             match stream.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&tmp[..n]);
-                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 {
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers_text = String::from_utf8_lossy(&buf[..pos]);
+                            let content_length = headers_text
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    if name.eq_ignore_ascii_case("content-length") {
+                                        value.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            need = end + content_length;
+                        }
+                    }
+                    if buf.len() > 512 * 1024 {
+                        break;
+                    }
+                    if header_end.is_some() && buf.len() >= need {
                         break;
                     }
                 }
                 Err(_) => break,
             }
         }
-        let text = String::from_utf8_lossy(&buf).to_string();
-        let request_line = text.lines().next().unwrap_or("").to_string();
+        let split = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|pos| pos + 4)
+            .unwrap_or(buf.len());
+        let head_bytes = &buf[..split.saturating_sub(4).min(buf.len())];
+        let head_text = String::from_utf8_lossy(head_bytes).to_string();
+        let body_text = String::from_utf8_lossy(&buf[split.min(buf.len())..]).to_string();
+        let request_line = head_text.lines().next().unwrap_or("").to_string();
         requests.lock().unwrap().push(request_line.clone());
+        let method = request_line.split_whitespace().next().unwrap_or("GET");
         let target = request_line
             .split_whitespace()
             .nth(1)
             .unwrap_or("/")
             .to_string();
         let path = target.split('?').next().unwrap_or("/").to_string();
-        let route = routes.lock().unwrap().get(&path).cloned();
-        let resp = route.unwrap_or(MockResponse {
+        let direct = {
+            let map = routes.lock().unwrap();
+            map.get(&target).or_else(|| map.get(&path)).cloned()
+        };
+        let sequenced = if direct.is_none() {
+            let mut seqs = sequences.lock().unwrap();
+            let entry = if seqs.contains_key(&path) {
+                seqs.get_mut(&path)
+            } else {
+                seqs.get_mut(&target)
+            };
+            entry.and_then(|(responses, index)| {
+                if responses.is_empty() {
+                    return None;
+                }
+                let at = (*index).min(responses.len() - 1);
+                *index = index.saturating_add(1);
+                Some(responses[at].clone())
+            })
+        } else {
+            None
+        };
+        let route = match direct.or(sequenced) {
+            Some(response) => Some(response),
+            None => body_routes
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(route_path, needle, _)| {
+                    (path == *route_path || target == *route_path)
+                        && body_text.contains(needle.as_str())
+                })
+                .map(|(_, _, response)| response.clone()),
+        };
+        let mut resp = route.unwrap_or(MockResponse {
             status: 404,
             content_type: "text/plain".into(),
             body: b"not found".to_vec(),
+            headers: Vec::new(),
+            delay: None,
+            content_length: None,
         });
+        if let Some(delay) = resp.delay.take() {
+            thread::sleep(delay);
+        }
         let reason = match resp.status {
             200 => "OK",
+            206 => "Partial Content",
+            301 => "Moved Permanently",
+            302 => "Found",
+            304 => "Not Modified",
             404 => "Not Found",
             500 => "Internal Server Error",
             _ => "Status",
         };
-        let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        let declared_length = resp.content_length.unwrap_or(resp.body.len());
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
             resp.status,
             reason,
             resp.content_type,
-            resp.body.len()
+            declared_length
         );
+        for (name, value) in &resp.headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
         let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(&resp.body);
+        if method != "HEAD" {
+            let _ = stream.write_all(&resp.body);
+        }
         let _ = stream.flush();
     }
 }

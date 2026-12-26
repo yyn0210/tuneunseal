@@ -1,0 +1,22 @@
+{
+  "code": 200,
+  "result": {
+    "songs": [
+      {
+        "id": 186016,
+        "name": "晴天",
+        "artists": [{ "name": "周杰伦" }],
+        "album": { "name": "叶惠美" },
+        "duration": 269000
+      },
+      {
+        "id": 2001,
+        "name": "Blue Bird",
+        "ar": [{ "name": "Ikimono Gakari" }, { "name": "Guest" }],
+        "al": { "name": "Single" },
+        "dt": 210000
+      },
+      { "id": 0, "name": "ignored" }
+    ]
+  }
+}

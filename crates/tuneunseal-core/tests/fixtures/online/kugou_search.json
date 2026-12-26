@@ -1,0 +1,43 @@
+{
+  "status": 1,
+  "data": {
+    "total": 3,
+    "info": [
+      {
+        "hash": "abc123",
+        "songname": "晴天",
+        "singername": "周杰伦",
+        "album_name": "叶惠美",
+        "duration": 269,
+        "filesize": 4000000,
+        "pay_type": 0,
+        "price": 0,
+        "privilege": 0,
+        "320hash": "DEF456",
+        "320filesize": 12000000,
+        "320privilege": 0,
+        "pay_type_320": 0,
+        "price_320": 0,
+        "sqhash": "GHI789",
+        "sqfilesize": 30000000,
+        "sqprivilege": 0,
+        "pay_type_sq": 0,
+        "price_sq": 0
+      },
+      {
+        "hash": "paidhash",
+        "songname": "付费歌",
+        "singername": "歌手",
+        "album_name": "专辑",
+        "duration": 200,
+        "filesize": 3000000,
+        "pay_type": 1,
+        "price": 200,
+        "privilege": 1,
+        "320hash": "",
+        "sqhash": ""
+      },
+      { "hash": "", "songname": "bad" }
+    ]
+  }
+}

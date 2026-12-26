@@ -659,6 +659,14 @@ impl TuneUnsealApp {
         }
 
         middle = middle
+            .child(self.nav_row(
+                "nav-online-search",
+                View::OnlineSearch,
+                "online-search",
+                "在线搜索".into(),
+                &colors,
+                cx,
+            ))
             .child(
                 div()
                     .flex()

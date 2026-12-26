@@ -19,6 +19,10 @@ use tuneunseal_core::crypto;
 use tuneunseal_core::library::{self, ScanReport};
 use tuneunseal_core::m3u;
 use tuneunseal_core::model::{sanitize_session, SessionState};
+use tuneunseal_core::online::{
+    self, OnlineConfig, OnlineSearchEvent, OnlineSearchOptions, OnlineSearchResult,
+    OnlineSourceError, OnlineTrack,
+};
 use tuneunseal_core::playlist::{self, search_tracks};
 use tuneunseal_core::sources;
 use tuneunseal_core::store::Store;
@@ -49,6 +53,22 @@ pub enum AppEvent {
     SourceFetched { url: String, result: Result<SourceManifest, String> },
     SourceSearchFinished { source_id: String, result: Result<Vec<SourceTrack>, String> },
     SourceAudioReady { source_id: String, track: SourceTrack, result: Result<PathBuf, String> },
+    OnlineSourceFinished {
+        search_id: u64,
+        source_id: String,
+        rows: Vec<OnlineTrack>,
+        error: Option<String>,
+    },
+    OnlineSearchDone {
+        search_id: u64,
+        result: OnlineSearchResult,
+    },
+    OnlineAudioReady {
+        search_id: u64,
+        track_key: String,
+        track: OnlineTrack,
+        result: Result<PathBuf, String>,
+    },
     UpdateChecked { result: Result<UpdateCheck, String> },
     UpdateDownloaded { manifest: UpdateManifest, result: Result<PathBuf, String> },
     UpdateInstallFinished { version: String, path: PathBuf, result: Result<(), String> },
@@ -77,6 +97,19 @@ pub struct TuneUnsealApp {
     pub(crate) last_search_text: String,
     pub(crate) source_url_input: Entity<TextInput>,
     pub(crate) source_query_input: Entity<TextInput>,
+    pub(crate) online_query_input: Entity<TextInput>,
+    pub(crate) online_filter_input: Entity<TextInput>,
+    pub(crate) online_filter_text: String,
+    pub(crate) online_searching: bool,
+    pub(crate) online_search_id: u64,
+    pub(crate) online_search_query: String,
+    pub(crate) online_search_sources: Vec<String>,
+    pub(crate) online_done_sources: Vec<String>,
+    pub(crate) online_preview: Vec<OnlineTrack>,
+    pub(crate) online_results: Vec<OnlineTrack>,
+    pub(crate) online_errors: Vec<OnlineSourceError>,
+    pub(crate) online_show_hidden: bool,
+    pub(crate) online_audio_downloading: Option<String>,
     pub(crate) playlist_name_input: Entity<TextInput>,
     pub(crate) update_url_input: Entity<TextInput>,
     pub(crate) tag_title_input: Entity<TextInput>,
@@ -210,6 +243,18 @@ impl TuneUnsealApp {
         let search_input = make_input(cx, "搜索本地音乐", "", &colors);
         let source_url_input = make_input(cx, "输入音源清单 URL（http/https）", "", &colors);
         let source_query_input = make_input(cx, "搜索该音源的歌曲", "", &colors);
+        let online_query_input = make_input(
+            cx,
+            "输入歌名 / 歌手，回车或点「搜索」",
+            "",
+            &colors,
+        );
+        let online_filter_input = make_input(
+            cx,
+            "筛选：空格分隔多个关键词，支持 歌名: / 歌手: / 专辑:",
+            "",
+            &colors,
+        );
         let playlist_name_input = make_input(cx, "输入歌单名称", "", &colors);
         let update_url_input = make_input(cx, "更新清单地址（http/https）", &settings.update_url, &colors);
         let tag_title_input = make_input(cx, "标题", "", &colors);
@@ -292,6 +337,19 @@ impl TuneUnsealApp {
             last_search_text: String::new(),
             source_url_input,
             source_query_input,
+            online_query_input,
+            online_filter_input,
+            online_filter_text: String::new(),
+            online_searching: false,
+            online_search_id: 0,
+            online_search_query: String::new(),
+            online_search_sources: Vec::new(),
+            online_done_sources: Vec::new(),
+            online_preview: Vec::new(),
+            online_results: Vec::new(),
+            online_errors: Vec::new(),
+            online_show_hidden: false,
+            online_audio_downloading: None,
             playlist_name_input,
             update_url_input,
             tag_title_input,
@@ -560,6 +618,8 @@ impl TuneUnsealApp {
             &self.search_input,
             &self.source_url_input,
             &self.source_query_input,
+            &self.online_query_input,
+            &self.online_filter_input,
             &self.playlist_name_input,
             &self.update_url_input,
             &self.tag_title_input,
@@ -608,6 +668,8 @@ impl TuneUnsealApp {
             &self.search_input,
             &self.source_url_input,
             &self.source_query_input,
+            &self.online_query_input,
+            &self.online_filter_input,
             &self.playlist_name_input,
             &self.update_url_input,
             &self.tag_title_input,
@@ -634,6 +696,19 @@ impl TuneUnsealApp {
         let modifiers = &event.keystroke.modifiers;
         let ctrl = modifiers.control || modifiers.platform;
         let text_focused = self.text_input_focused(window, cx);
+        if self.view == View::OnlineSearch
+            && !ctrl
+            && !modifiers.alt
+            && event.keystroke.key.eq_ignore_ascii_case("enter")
+            && self
+                .online_query_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            self.start_online_search(cx);
+            return;
+        }
         let Some(shortcut) = resolve_shortcut(
             &event.keystroke.key,
             ctrl,
@@ -1650,6 +1725,117 @@ impl TuneUnsealApp {
         cx.notify();
     }
 
+    // ------------------------------------------------------------------ built-in online search
+
+    pub fn start_online_search(&mut self, cx: &mut Context<Self>) {
+        if self.online_searching {
+            return;
+        }
+        let query = self.online_query_input.read(cx).text().trim().to_string();
+        if query.is_empty() {
+            self.set_status(StatusMessage::error("请输入关键词"));
+            cx.notify();
+            return;
+        }
+        let sources = self.settings.online_selected_sources();
+        if sources.is_empty() {
+            self.set_status(StatusMessage::error("至少勾选一个音源"));
+            cx.notify();
+            return;
+        }
+        self.online_search_id = self.online_search_id.wrapping_add(1);
+        let search_id = self.online_search_id;
+        self.online_searching = true;
+        self.online_search_query = query.clone();
+        self.online_search_sources = sources.clone();
+        self.online_done_sources.clear();
+        self.online_preview.clear();
+        self.online_results.clear();
+        self.online_errors.clear();
+        self.online_audio_downloading = None;
+        let options = OnlineSearchOptions {
+            sources,
+            query: query.clone(),
+            limit: self.settings.online_limit,
+            config: OnlineConfig::default(),
+        };
+        let tx = self.events_tx.clone();
+        std::thread::spawn(move || {
+            online::search_online(&options, move |event| {
+                let app_event = match event {
+                    OnlineSearchEvent::SourceFinished {
+                        source_id,
+                        rows,
+                        error,
+                    } => AppEvent::OnlineSourceFinished {
+                        search_id,
+                        source_id,
+                        rows,
+                        error,
+                    },
+                    OnlineSearchEvent::Done(result) => AppEvent::OnlineSearchDone { search_id, result },
+                };
+                let _ = tx.send(app_event);
+            });
+        });
+        self.set_status(StatusMessage::info(format!("正在搜索「{query}」…")));
+        cx.notify();
+    }
+
+    pub fn toggle_online_source(&mut self, source_id: &str, selected: bool, cx: &mut Context<Self>) {
+        self.settings.toggle_online_source(source_id, selected);
+        let _ = self.store.save_settings(&self.settings);
+        cx.notify();
+    }
+
+    pub fn toggle_online_show_hidden(&mut self, cx: &mut Context<Self>) {
+        self.online_show_hidden = !self.online_show_hidden;
+        cx.notify();
+    }
+
+    pub fn adjust_online_limit(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let current = self.settings.online_limit as i32;
+        let next = (current + delta)
+            .clamp(online::ONLINE_LIMIT_MIN as i32, online::ONLINE_LIMIT_MAX as i32)
+            as u32;
+        if next != self.settings.online_limit {
+            self.settings.set_online_limit(next);
+            let _ = self.store.save_settings(&self.settings);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_online_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.online_filter_input
+            .update(cx, |input, cx| input.clear(window, cx));
+        self.online_filter_text.clear();
+        cx.notify();
+    }
+
+    pub fn play_online_track(&mut self, track: OnlineTrack, cx: &mut Context<Self>) {
+        if !track.playable || self.online_audio_downloading.is_some() {
+            return;
+        }
+        let key = track.key();
+        let search_id = self.online_search_id;
+        self.online_audio_downloading = Some(key.clone());
+        self.set_status(StatusMessage::info(format!("获取音频中…：{}", track.title)));
+        let tx = self.events_tx.clone();
+        let cache_dir = self.store.cache_dir().to_path_buf();
+        let config = OnlineConfig::default();
+        std::thread::spawn(move || {
+            let result = online::acquire_online_audio(&track, &cache_dir, &config)
+                .map_err(|err| err.to_string());
+            let _ = tx.send(AppEvent::OnlineAudioReady {
+                search_id,
+                track_key: key,
+                track,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
     // ------------------------------------------------------------------ DSP / equalizer
 
     fn apply_dsp(&mut self, dsp: tuneunseal_core::DspSettings, cx: &mut Context<Self>) {
@@ -1886,6 +2072,11 @@ impl TuneUnsealApp {
             if !self.last_search_text.trim().is_empty() && self.view != View::Search {
                 self.set_view_internal(View::Search);
             }
+            changed = true;
+        }
+        let online_filter = self.online_filter_input.read(cx).text();
+        if online_filter != self.online_filter_text {
+            self.online_filter_text = online_filter;
             changed = true;
         }
 
@@ -2202,6 +2393,108 @@ impl TuneUnsealApp {
                         self.set_status(StatusMessage::info(format!("正在播放：{}", track.title)));
                     }
                     Err(err) => self.set_status(StatusMessage::error(format!("获取音频失败：{err}"))),
+                }
+            }
+            AppEvent::OnlineSourceFinished {
+                search_id,
+                source_id,
+                rows,
+                error,
+            } => {
+                if search_id != self.online_search_id || !self.online_searching {
+                    return;
+                }
+                if !self.online_done_sources.contains(&source_id) {
+                    self.online_done_sources.push(source_id.clone());
+                }
+                match error {
+                    Some(message) => {
+                        if !self.online_errors.iter().any(|e| e.source_id == source_id) {
+                            self.online_errors.push(OnlineSourceError { source_id, message });
+                        }
+                    }
+                    None => self.online_preview.extend(rows),
+                }
+            }
+            AppEvent::OnlineSearchDone { search_id, result } => {
+                if search_id != self.online_search_id {
+                    return;
+                }
+                self.online_searching = false;
+                self.online_preview.clear();
+                self.online_results = result.tracks;
+                self.online_errors = result.errors;
+                let (no_link, trial) = online::online_hidden_counts(&self.online_results);
+                let hidden = no_link + trial;
+                let playable = self
+                    .online_results
+                    .iter()
+                    .filter(|track| track.playable)
+                    .count();
+                let selected_total = self.online_search_sources.len().max(1);
+                if playable == 0 && self.online_errors.len() >= selected_total {
+                    let detail = self
+                        .online_errors
+                        .first()
+                        .map(|error| {
+                            format!(
+                                "{}：{}",
+                                online::online_source_name(&error.source_id),
+                                error.message
+                            )
+                        })
+                        .unwrap_or_default();
+                    self.set_status(StatusMessage::error(format!(
+                        "全部音源搜索失败：{detail}"
+                    )));
+                } else if playable == 0 && hidden > 0 {
+                    self.set_status(StatusMessage::info(format!(
+                        "搜到 {hidden} 首，但均未找到完整直链（已隐藏）"
+                    )));
+                } else if playable == 0 && self.online_errors.is_empty() {
+                    self.set_status(StatusMessage::info("没有找到相关歌曲"));
+                } else {
+                    let mut text = format!("在线搜索完成：{playable} 首可播放");
+                    if hidden > 0 {
+                        text.push_str(&format!(
+                            " · 已隐藏 {hidden} 首（未找到直链 {no_link} / 仅试听 {trial}）"
+                        ));
+                    }
+                    if !self.online_errors.is_empty() {
+                        text.push_str(&format!(" · {} 个音源失败", self.online_errors.len()));
+                    }
+                    self.set_status(StatusMessage::success(text));
+                }
+            }
+            AppEvent::OnlineAudioReady {
+                search_id,
+                track_key,
+                track,
+                result,
+            } => {
+                // Ignore completions from a superseded search or download request
+                // instead of letting them overwrite the current state / playback.
+                if search_id != self.online_search_id
+                    || self.online_audio_downloading.as_deref() != Some(track_key.as_str())
+                {
+                    return;
+                }
+                self.online_audio_downloading = None;
+                match result {
+                    Ok(path) => {
+                        let name = online::online_source_name(&track.source_id);
+                        let item = online_queue_item(&track, &name, path);
+                        self.queue_items = vec![item.clone()];
+                        self.engine.play_queue(vec![item], 0);
+                        self.session_dirty = true;
+                        self.set_status(StatusMessage::info(format!(
+                            "正在播放：{}",
+                            track.title
+                        )));
+                    }
+                    Err(err) => {
+                        self.set_status(StatusMessage::error(format!("获取音频失败：{err}")));
+                    }
                 }
             }
             AppEvent::UpdateChecked { result } => {

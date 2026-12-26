@@ -261,10 +261,20 @@ pub struct Settings {
     pub close_to_tray: bool,
     #[serde(default = "default_playback_speed")]
     pub playback_speed: f32,
+    #[serde(default)]
+    pub online_sources: Vec<String>,
+    #[serde(default)]
+    pub online_sources_set: bool,
+    #[serde(default = "default_online_limit")]
+    pub online_limit: u32,
 }
 
 fn default_playback_speed() -> f32 {
     DEFAULT_PLAYBACK_SPEED
+}
+
+fn default_online_limit() -> u32 {
+    crate::online::ONLINE_LIMIT_DEFAULT
 }
 
 impl Default for Settings {
@@ -282,6 +292,9 @@ impl Default for Settings {
             update_url: DEFAULT_UPDATE_URL.into(),
             close_to_tray: true,
             playback_speed: DEFAULT_PLAYBACK_SPEED,
+            online_sources: Vec::new(),
+            online_sources_set: false,
+            online_limit: crate::online::ONLINE_LIMIT_DEFAULT,
         }
     }
 }
@@ -303,6 +316,49 @@ impl Settings {
         }
         self.update_url = self.update_url.trim().to_string();
         self.playback_speed = sanitize_playback_speed(self.playback_speed);
+        self.online_limit = crate::online::clamp_online_limit(self.online_limit);
+        if self.online_sources_set {
+            self.online_sources = crate::online::canonical_online_sources(&self.online_sources);
+        } else {
+            self.online_sources.clear();
+        }
+    }
+
+    /// Effective selected source IDs. Before the user ever changes the
+    /// selection (`online_sources_set == false`) all built-in sources are
+    /// selected; once set, an empty list means "none selected" and persists.
+    pub fn online_selected_sources(&self) -> Vec<String> {
+        if self.online_sources_set {
+            crate::online::canonical_online_sources(&self.online_sources)
+        } else {
+            crate::online::online_source_ids()
+        }
+    }
+
+    /// Persist a user selection (always marks the selection as explicitly set).
+    pub fn set_online_selected_sources(&mut self, selected: &[String]) {
+        self.online_sources = crate::online::canonical_online_sources(selected);
+        self.online_sources_set = true;
+    }
+
+    pub fn online_source_selected(&self, source_id: &str) -> bool {
+        self.online_selected_sources().iter().any(|id| id == source_id)
+    }
+
+    pub fn toggle_online_source(&mut self, source_id: &str, selected: bool) {
+        if !crate::online::online_source_exists(source_id) {
+            return;
+        }
+        let mut current = self.online_selected_sources();
+        current.retain(|id| id != source_id);
+        if selected {
+            current.push(source_id.to_string());
+        }
+        self.set_online_selected_sources(&current);
+    }
+
+    pub fn set_online_limit(&mut self, limit: u32) {
+        self.online_limit = crate::online::clamp_online_limit(limit);
     }
 
     pub fn dsp(&self) -> DspSettings {

@@ -1,6 +1,7 @@
 //! Pure UI state types, shortcut resolution and formatting helpers.
 
 use std::path::PathBuf;
+use tuneunseal_core::online::OnlineTrack;
 use tuneunseal_core::{SourceTrack, UpdateManifest};
 
 /// Playback source list used to build the queue when a row is clicked.
@@ -26,6 +27,7 @@ pub enum View {
     Album(String),
     Artist(String),
     Sources,
+    OnlineSearch,
     Equalizer,
     Settings,
 }
@@ -284,6 +286,23 @@ pub fn title_hash(title: &str) -> usize {
 pub fn remote_queue_item(source_id: &str, source_name: &str, track: &SourceTrack, path: PathBuf) -> tuneunseal_core::QueueItem {
     tuneunseal_core::QueueItem {
         id: format!("source:{source_id}:{}", track.id),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        path,
+        duration_ms: track.duration_ms,
+        source_label: Some(source_name.to_string()),
+    }
+}
+
+/// Build a queue item for a built-in online search track whose audio was cached at `path`.
+pub fn online_queue_item(
+    track: &OnlineTrack,
+    source_name: &str,
+    path: PathBuf,
+) -> tuneunseal_core::QueueItem {
+    tuneunseal_core::QueueItem {
+        id: format!("online:{}:{}", track.source_id, track.id),
         title: track.title.clone(),
         artist: track.artist.clone(),
         album: track.album.clone(),
@@ -573,6 +592,31 @@ mod tests {
         assert_eq!(resolve_shortcut("space", true, false, false, false), None);
         assert_eq!(resolve_shortcut("a", false, false, false, false), None);
         assert_eq!(resolve_shortcut("f", false, true, false, false), None);
+    }
+
+    #[test]
+    fn online_queue_item_keeps_metadata_and_source_label() {
+        let track = OnlineTrack {
+            source_id: "kuwo".into(),
+            id: "1001".into(),
+            title: "晴天".into(),
+            artist: "周杰伦".into(),
+            album: "叶惠美".into(),
+            duration_ms: 269_000,
+            format: "flac".into(),
+            size_bytes: 55_000_000,
+            cover_url: None,
+            stream_url: None,
+            playable: true,
+            hidden_reason: None,
+        };
+        let item = online_queue_item(&track, "酷我", PathBuf::from("C:/cache/remote/kuwo/a.flac"));
+        assert_eq!(item.id, "online:kuwo:1001");
+        assert_eq!(item.title, "晴天");
+        assert_eq!(item.artist, "周杰伦");
+        assert_eq!(item.album, "叶惠美");
+        assert_eq!(item.duration_ms, 269_000);
+        assert_eq!(item.source_label.as_deref(), Some("酷我"));
     }
 
     #[test]

@@ -13,6 +13,7 @@ use gpui::{
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use tuneunseal_core::online::{self, ONLINE_SOURCES};
 use tuneunseal_core::playlist::search_tracks;
 use tuneunseal_core::{
     ThemeMode, Track, EQ_FREQUENCIES_HZ, EQ_PRESETS, APP_VERSION,
@@ -467,6 +468,7 @@ impl TuneUnsealApp {
                 )
             }
             View::Sources => self.page_sources(cx),
+            View::OnlineSearch => self.page_online_search(cx),
             View::Equalizer => self.page_equalizer(cx),
             View::Settings => self.page_settings(cx),
         };
@@ -1320,6 +1322,612 @@ impl TuneUnsealApp {
             page = page.child(search_section);
         }
         page.into_any_element()
+    }
+
+    // ------------------------------------------------------------------ built-in online search
+
+    fn page_online_search(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = self.colors();
+        let selected_sources = self.settings.online_selected_sources();
+        let searching = self.online_searching;
+        let query_empty = self.online_search_query.trim().is_empty();
+        let filter = self.online_filter_text.trim().to_string();
+
+        // Precompute visible rows and status values.
+        let display_rows: Vec<tuneunseal_core::online::OnlineTrack> = if searching {
+            self.online_preview
+                .iter()
+                .filter(|track| {
+                    (track.playable || self.online_show_hidden)
+                        && online::online_filter_matches(track, &filter)
+                })
+                .cloned()
+                .collect()
+        } else {
+            self.online_results
+                .iter()
+                .filter(|track| {
+                    (track.playable || self.online_show_hidden)
+                        && online::online_filter_matches(track, &filter)
+                })
+                .cloned()
+                .collect()
+        };
+        let (hidden_no_link, hidden_trial) = online::online_hidden_counts(&self.online_results);
+        let hidden_total = hidden_no_link + hidden_trial;
+        let playable_total = self
+            .online_results
+            .iter()
+            .filter(|track| track.playable)
+            .count();
+        let selected_total = self.online_search_sources.len().max(1);
+        let visible_playable = self
+            .online_results
+            .iter()
+            .filter(|track| {
+                track.playable && online::online_filter_matches(track, &filter)
+            })
+            .count();
+
+        let mut page = self.page("page-online-search", &colors).child(self.page_header(
+            "在线搜索",
+            "聚合 5 个内置音源搜索歌曲，获取完整音频到本地缓存后交给播放引擎播放（不提供下载管理、歌词与账号同步）",
+            &colors,
+        ));
+
+        // ---- search card: keyword + sources + limit ----
+        let search_label = if searching { "搜索中…" } else { "搜索" };
+        let mut search_card = self
+            .card(&colors)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.input_box(&colors, self.online_query_input.clone()))
+                    .child(
+                        self.button("online-search-btn", search_label, true, &colors)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.start_online_search(cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(colors.muted)
+                    .child("按回车或点击「搜索」；空关键词与未勾选任何音源不会发起请求。搜索进行中会忽略重复点击。"),
+            );
+
+        let mut source_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(colors.muted)
+                    .child("音源"),
+            );
+        for source in ONLINE_SOURCES {
+            let checked = selected_sources.iter().any(|id| id == source.id);
+            let sid = source.id.to_string();
+            let chip = div()
+                .id(format!("online-source-{}", source.id))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .px(px(9.))
+                .py(px(5.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .bg(if checked { colors.accent_soft } else { colors.elevated })
+                .border_1()
+                .border_color(if checked { colors.accent_border } else { colors.border })
+                .hover(move |style| style.bg(colors.hover))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(16.))
+                        .rounded(px(4.))
+                        .bg(if checked { colors.accent } else { colors.surface })
+                        .border_1()
+                        .border_color(if checked { colors.accent } else { colors.border })
+                        .when(checked, |el| el.child(icon("check", 11., colors.on_accent))),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(if checked { colors.accent } else { colors.text })
+                        .child(source.name),
+                )
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    let next = !this.settings.online_source_selected(&sid);
+                    this.toggle_online_source(&sid, next, cx);
+                }));
+            source_row = source_row.child(chip);
+        }
+        search_card = search_card.child(source_row);
+
+        let limit = self.settings.online_limit;
+        search_card = search_card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(colors.muted)
+                        .child("每源条数"),
+                )
+                .child(
+                    self.button("online-limit-dec", "−", false, &colors)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.adjust_online_limit(-5, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .w(px(36.))
+                        .flex()
+                        .justify_center()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.text)
+                        .child(format!("{limit}")),
+                )
+                .child(
+                    self.button("online-limit-inc", "+", false, &colors)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.adjust_online_limit(5, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(colors.muted)
+                        .child("范围 5–50，默认 20；勾选与条数修改后自动保存到设置"),
+                ),
+        );
+        page = page.child(search_card);
+
+        // ---- filter row (shown once a search has been launched) ----
+        if !query_empty || searching {
+            let mut filter_row = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(self.input_box(&colors, self.online_filter_input.clone()))
+                .child(
+                    self.button("online-filter-clear", "清除筛选", false, &colors)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_online_filter(window, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(colors.muted)
+                                .child("显示不可播放"),
+                        )
+                        .child(
+                            self.switch("online-show-hidden", self.online_show_hidden, &colors)
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.toggle_online_show_hidden(cx)
+                                })),
+                        ),
+                );
+            if !searching && hidden_total > 0 {
+                filter_row = filter_row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(colors.muted)
+                        .child(format!(
+                            "已隐藏 {hidden_total} 首（未找到直链 {hidden_no_link} / 仅试听 {hidden_trial}）"
+                        )),
+                );
+            }
+            page = page.child(self.card(&colors).child(filter_row));
+        }
+
+        // ---- inline status text ----
+        let (status_text, status_error): (Option<String>, bool) = if searching {
+            let done = self.online_done_sources.len();
+            if done < selected_total {
+                (
+                    Some(format!(
+                        "正在搜索「{}」… 已完成 {done} / {selected_total} 个音源",
+                        self.online_search_query
+                    )),
+                    false,
+                )
+            } else {
+                (
+                    Some(format!(
+                        "已收到 {} 条结果（{selected_total} 个音源已完成），正在逐首获取可用音频直链…",
+                        self.online_preview.len()
+                    )),
+                    false,
+                )
+            }
+        } else if query_empty {
+            (None, false)
+        } else if playable_total == 0 && self.online_errors.len() >= selected_total {
+            (Some("全部音源搜索失败".to_string()), true)
+        } else if playable_total == 0 && hidden_total > 0 {
+            (
+                Some(format!(
+                    "搜到 {hidden_total} 首，但均未找到完整直链（已隐藏）"
+                )),
+                false,
+            )
+        } else if playable_total == 0 && self.online_errors.is_empty() {
+            (
+                Some("没有找到相关歌曲，请尝试其他关键词".to_string()),
+                false,
+            )
+        } else {
+            let mut text = format!("搜索完成：共 {playable_total} 首可播放");
+            if hidden_total > 0 {
+                text.push_str(&format!(
+                    " · 已隐藏 {hidden_total} 首（未找到直链 {hidden_no_link} / 仅试听 {hidden_trial}）"
+                ));
+            }
+            if !self.online_errors.is_empty() {
+                text.push_str(&format!(" · {} 个音源失败", self.online_errors.len()));
+            }
+            if !filter.is_empty() {
+                text.push_str(&format!(
+                    " · 筛选后显示 {visible_playable} / {playable_total} 首"
+                ));
+            }
+            (Some(text), false)
+        };
+
+        if !self.online_errors.is_empty() {
+            let mut error_block = div().flex().flex_col().gap(px(4.)).flex_none();
+            for error in &self.online_errors {
+                error_block = error_block.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(icon("shield", 12., colors.error))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(colors.error)
+                                .child(format!(
+                                    "{}：{}",
+                                    online::online_source_name(&error.source_id),
+                                    error.message
+                                )),
+                        ),
+                );
+            }
+            page = page.child(error_block);
+        }
+        if let Some(text) = status_text {
+            page = page.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(if status_error { colors.error } else { colors.muted })
+                    .child(text),
+            );
+        }
+
+        // ---- results table / empty states ----
+        if display_rows.is_empty() {
+            let empty = if searching {
+                let hidden_preview = self
+                    .online_preview
+                    .iter()
+                    .filter(|track| !track.playable)
+                    .count();
+                if !self.online_preview.is_empty() && hidden_preview > 0 && !self.online_show_hidden {
+                    empty_state(
+                        "online-search",
+                        "正在搜索…",
+                        &format!(
+                            "已收到 {} 条结果，其中 {} 条暂不可播放已默认隐藏；打开「显示不可播放」可查看",
+                            self.online_preview.len(),
+                            hidden_preview
+                        ),
+                        &colors,
+                    )
+                } else {
+                    empty_state(
+                        "online-search",
+                        "正在搜索…",
+                        "各音源返回后结果会逐步显示在这里",
+                        &colors,
+                    )
+                }
+            } else if query_empty {
+                empty_state(
+                    "online-search",
+                    "输入关键词开始在线搜索",
+                    "聚合酷我 / 网易云 / 酷狗 / QQ 音乐 / 音乐库；双击结果或点击播放按钮获取音频后播放",
+                    &colors,
+                )
+            } else if !self.online_results.is_empty() && !filter.is_empty() {
+                empty_state(
+                    "search",
+                    "没有符合筛选条件的歌曲",
+                    "调整筛选关键词，或点击「清除筛选」恢复全部",
+                    &colors,
+                )
+            } else if playable_total == 0 && hidden_total > 0 && !self.online_show_hidden {
+                return page
+                    .child(empty_state(
+                        "music",
+                        &format!("已隐藏 {hidden_total} 首不可播放曲目"),
+                        "未找到完整直链或仅有试听片段；打开「显示不可播放」可查看条目与原因",
+                        &colors,
+                    ))
+                    .into_any_element();
+            } else if playable_total == 0 && self.online_errors.len() >= selected_total {
+                empty_state(
+                    "shield",
+                    "全部音源搜索失败",
+                    "请检查网络连接或稍后重试；各音源错误见上方列表",
+                    &colors,
+                )
+            } else {
+                empty_state(
+                    "search",
+                    "没有找到相关歌曲",
+                    "换个关键词试试，或勾选更多音源",
+                    &colors,
+                )
+            };
+            return page.child(empty).into_any_element();
+        }
+
+        let table_header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .pb(px(4.))
+            .text_size(px(12.))
+            .text_color(colors.muted)
+            .border_b_1()
+            .border_color(colors.border)
+            .child(div().w(px(28.)).flex_none().child(""))
+            .child(div().flex_1().min_w(px(0.)).child("歌曲"))
+            .child(div().w(px(110.)).flex_none().child("歌手"))
+            .child(div().w(px(130.)).flex_none().child("专辑"))
+            .child(div().w(px(52.)).flex_none().child("时长"))
+            .child(div().w(px(46.)).flex_none().child("格式"))
+            .child(div().w(px(76.)).flex_none().child("大小"))
+            .child(div().w(px(64.)).flex_none().child("来源"));
+
+        let mut list = div().flex().flex_col().gap(px(2.)).flex_none();
+        for (index, track) in display_rows.iter().enumerate() {
+            let track_key = track.key();
+            let downloading = self.online_audio_downloading.as_deref() == Some(track_key.as_str());
+            let playable = track.playable;
+            let pending = searching && !playable;
+            let reason = track.hidden_reason.map(|reason| reason.label()).unwrap_or("");
+
+            let mut play_cell = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(28.))
+                .h(px(28.));
+            if playable && !downloading {
+                let track_for_play = track.clone();
+                play_cell = play_cell.child(
+                    icon_button(
+                        format!("online-play-{index}-{}", track.id),
+                        "play",
+                        16.,
+                        colors.accent,
+                        colors.hover,
+                        6.,
+                    )
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.play_online_track(track_for_play.clone(), cx)
+                    })),
+                );
+            } else if playable && downloading {
+                play_cell = play_cell.child(icon("refresh", 16., colors.accent));
+            } else {
+                play_cell = play_cell.child(icon("play", 16., colors.border));
+            }
+
+            let artist = if track.artist.trim().is_empty() {
+                "未知歌手".to_string()
+            } else {
+                track.artist.clone()
+            };
+            let album = if track.album.trim().is_empty() {
+                "未知专辑".to_string()
+            } else {
+                track.album.clone()
+            };
+            let duration = if track.duration_ms == 0 {
+                "—".to_string()
+            } else {
+                format_ms(track.duration_ms)
+            };
+            let format_text = if track.format.trim().is_empty() {
+                "—".to_string()
+            } else {
+                track.format.to_ascii_uppercase()
+            };
+            let size_text = {
+                let text = online::format_size_text(track.size_bytes);
+                if text.is_empty() {
+                    "—".to_string()
+                } else {
+                    text
+                }
+            };
+            let source_name = online::online_source_name(&track.source_id);
+
+            let title_block = div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .flex_1()
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(13.5))
+                        .text_color(if downloading {
+                            colors.accent
+                        } else if playable || pending {
+                            colors.text
+                        } else {
+                            colors.muted
+                        })
+                        .child(track.title.clone()),
+                )
+                .when(downloading, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(colors.accent_soft)
+                            .text_size(px(10.5))
+                            .text_color(colors.accent)
+                            .child("获取音频中…"),
+                    )
+                })
+                .when(!downloading && pending, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(colors.elevated)
+                            .text_size(px(10.5))
+                            .text_color(colors.muted)
+                            .child("获取直链中…"),
+                    )
+                })
+                .when(!downloading && !searching && !playable, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(colors.elevated)
+                            .text_size(px(10.5))
+                            .text_color(colors.muted)
+                            .child(reason),
+                    )
+                });
+
+            let mut row = div()
+                .id(format!("online-row-{index}-{}", track.id))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(10.))
+                .h(px(52.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .hover(move |style| style.bg(colors.hover))
+                .child(div().w(px(28.)).flex_none().flex().justify_center().child(play_cell))
+                .child(title_block)
+                .child(
+                    div()
+                        .w(px(110.))
+                        .flex_none()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .text_color(colors.muted)
+                        .child(artist),
+                )
+                .child(
+                    div()
+                        .w(px(130.))
+                        .flex_none()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .text_color(colors.muted)
+                        .child(album),
+                )
+                .child(
+                    div()
+                        .w(px(52.))
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(colors.muted)
+                        .child(duration),
+                )
+                .child(
+                    div()
+                        .w(px(46.))
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(colors.muted)
+                        .child(format_text),
+                )
+                .child(
+                    div()
+                        .w(px(76.))
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(colors.muted)
+                        .child(size_text),
+                )
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_none()
+                        .child(
+                            div()
+                                .flex()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(colors.elevated)
+                                .text_size(px(11.5))
+                                .text_color(colors.muted)
+                                .child(source_name),
+                        ),
+                );
+            if playable {
+                let track_for_dbl = track.clone();
+                row = row.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                        if event.click_count >= 2 {
+                            this.play_online_track(track_for_dbl.clone(), cx);
+                        }
+                    }),
+                );
+            }
+            list = list.child(row);
+        }
+        page.child(table_header).child(list).into_any_element()
     }
 
     // ------------------------------------------------------------------ equalizer & DSP
