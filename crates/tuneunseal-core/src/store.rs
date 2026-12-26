@@ -421,6 +421,95 @@ mod tests {
     }
 
     #[test]
+    fn download_dir_persists_sanitizes_and_defaults_for_legacy_settings() {
+        let (dir, store) = store();
+        let system_downloads = dir.path().join("system-downloads");
+        let expected_default = system_downloads.join("TuneUnseal");
+        let defaults = Settings::default();
+        assert!(defaults.download_dir.is_empty());
+        assert_eq!(
+            crate::download::effective_download_dir_with_root(
+                &defaults,
+                store.data_dir(),
+                Some(&system_downloads)
+            ),
+            expected_default
+        );
+
+        // Legacy settings.json without download_dir loads as the default directory.
+        fs::write(
+            store.data_dir().join("settings.json"),
+            "{\"theme\":\"dark\",\"volume\":0.5}",
+        )
+        .unwrap();
+        let legacy = store.load_settings();
+        assert_eq!(legacy.volume, 0.5);
+        assert!(legacy.download_dir.is_empty());
+        assert_eq!(
+            crate::download::effective_download_dir_with_root(
+                &legacy,
+                store.data_dir(),
+                Some(&system_downloads)
+            ),
+            expected_default
+        );
+
+        // A valid absolute path is trimmed and persisted.
+        let custom = dir.path().join("my-music").join("downloads");
+        let mut settings = Settings::default();
+        settings.download_dir = format!("  {}  ", custom.display());
+        store.save_settings(&settings).unwrap();
+        let loaded = store.load_settings();
+        assert_eq!(loaded.download_dir, custom.to_string_lossy());
+        assert_eq!(
+            crate::download::effective_download_dir_with_root(
+                &loaded,
+                store.data_dir(),
+                Some(&system_downloads)
+            ),
+            custom
+        );
+
+        // Relative and NUL-containing paths fall back to the default on load.
+        fs::write(
+            store.data_dir().join("settings.json"),
+            "{\"download_dir\":\"relative/path\"}",
+        )
+        .unwrap();
+        assert_eq!(store.load_settings().download_dir, "");
+        fs::write(
+            store.data_dir().join("settings.json"),
+            "{\"download_dir\":\"music/../relative\"}",
+        )
+        .unwrap();
+        let relative = store.load_settings();
+        assert!(relative.download_dir.is_empty());
+        assert_eq!(
+            crate::download::effective_download_dir_with_root(
+                &relative,
+                store.data_dir(),
+                Some(&system_downloads)
+            ),
+            expected_default
+        );
+
+        // Clearing (restoring default) persists as an empty string.
+        let mut cleared = loaded.clone();
+        cleared.download_dir.clear();
+        store.save_settings(&cleared).unwrap();
+        let restored = store.load_settings();
+        assert!(restored.download_dir.is_empty());
+        assert_eq!(
+            crate::download::effective_download_dir_with_root(
+                &restored,
+                store.data_dir(),
+                Some(&system_downloads)
+            ),
+            expected_default
+        );
+    }
+
+    #[test]
     fn corrupt_settings_are_backed_up_and_reset() {
         let (_dir, store) = store();
         fs::write(store.data_dir().join("settings.json"), "{ not valid json").unwrap();

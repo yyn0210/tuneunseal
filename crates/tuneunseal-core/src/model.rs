@@ -267,6 +267,11 @@ pub struct Settings {
     pub online_sources_set: bool,
     #[serde(default = "default_online_limit")]
     pub online_limit: u32,
+    /// User-configured download directory; empty means the default
+    /// `<system downloads>/TuneUnseal` (or `<data_dir>/downloads` fallback).
+    /// Must be an absolute path when non-empty.
+    #[serde(default)]
+    pub download_dir: String,
 }
 
 fn default_playback_speed() -> f32 {
@@ -295,6 +300,7 @@ impl Default for Settings {
             online_sources: Vec::new(),
             online_sources_set: false,
             online_limit: crate::online::ONLINE_LIMIT_DEFAULT,
+            download_dir: String::new(),
         }
     }
 }
@@ -321,6 +327,13 @@ impl Settings {
             self.online_sources = crate::online::canonical_online_sources(&self.online_sources);
         } else {
             self.online_sources.clear();
+        }
+        self.download_dir = self.download_dir.trim().to_string();
+        if !self.download_dir.is_empty()
+            && !crate::download::is_absolute_download_dir(&self.download_dir)
+        {
+            // Illegal or relative paths fall back to the default download dir.
+            self.download_dir.clear();
         }
     }
 

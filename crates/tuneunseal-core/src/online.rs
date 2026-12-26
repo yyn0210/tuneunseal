@@ -531,6 +531,11 @@ fn probe_rows(
 
 // ------------------------------------------------------------------ direct link & cache
 
+/// Request headers required by a source when fetching its audio stream.
+pub(crate) fn stream_request_headers(source_id: &str) -> reqwest::header::HeaderMap {
+    providers::stream_request_headers(source_id)
+}
+
 /// Resolve a playable direct stream URL for a track from a built-in source.
 pub fn resolve_online_stream_url(
     source_id: &str,

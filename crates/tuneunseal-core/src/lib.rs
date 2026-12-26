@@ -1,6 +1,7 @@
 //! TuneUnseal core library: domain models, decryption, library, queue, sources and updates.
 
 pub mod crypto;
+pub mod download;
 pub mod library;
 pub mod lyrics;
 pub mod m3u;
