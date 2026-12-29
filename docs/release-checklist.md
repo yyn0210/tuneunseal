@@ -1,0 +1,57 @@
+# 发布前检查清单（M2 合规与安全发布）
+
+发布 TuneUnseal 版本前按本清单逐项核对并在发布记录中保留证据。涉及具体运营主体、联系方式、适用法域、签名证书或公证账号的条目，必须在法务/运营/发布负责人确认后填写，不得自行编造。
+
+## 1. 版本与源码
+
+- [ ] 版本号同时更新 4 处并保持一致：根 `Cargo.toml` 的 `[workspace.package].version`、`crates/tuneunseal-core/src/model.rs` 的 `APP_VERSION` 与 `APP_USER_AGENT`、`crates/tuneunseal-app/src/cli.rs` 的 `HELP_TEXT`、`crates/tuneunseal-app/tests/cli_tests.rs` 的版本断言。
+- [ ] 运行 `cargo update --workspace --offline` 同步 `Cargo.lock`，`packaging/check-version.sh --root . --print-version-only` 输出目标版本。
+- [ ] 无未提交改动；分支/提交已同步到发布所用提交，且公开仓库镜像不包含 `.comet/`、`docs/comet/`、`.agents/`、`AGENTS.md`、私有插件仓库内容或签名私钥。
+- [ ] `node tools/scan-sensitive.mjs source` 通过（无平台品牌、已移除能力、私有仓库名、历史依赖或敏感值）。
+
+## 2. 合规文件与法律信息
+
+- [ ] `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md` 与五份 M2 合规文件（`PRIVACY.md`、`TERMS.md`、`COPYRIGHT.md`、`TAKEDOWN.md`、`SECURITY.md`）均存在且非空。
+- [ ] `PRIVACY.md`、`TERMS.md`、`COPYRIGHT.md`、`TAKEDOWN.md`、`SECURITY.md` 中的运营主体、联系渠道、适用法域、责任限制、响应时限与投诉流程已由运营方确认并替换发布前占位内容（v0.6.0 已按产品负责人 2026-12-30 决定完成：运营主体 `janeluo`、项目域名 `tuneunseal.janeluo.com`、GitHub Issues/私有漏洞报告渠道、中国大陆法律）；`tools/check_compliance_artifacts.py --release-assets` 不得再出现占位内容。
+- [ ] 三份主要法律文档（隐私/条款/版权）保留显著声明：**与各音乐平台无任何关联、未获授权或认可**。
+- [ ] 如涉及第三方许可（含 MPL-2.0 等文件级 copyleft 组件），`THIRD_PARTY_NOTICES.md` 已同步并保留源码获取方式；`unlock-music/cli`、`@jixun/kugou-crypto`、`ncm2mp3-core` 等已移除依赖未回流。
+- [ ] 法律文件/合规文本如有实质修改，已按需由执业律师复核；本清单与仓库内合规审查文档不替代正式法律意见。
+
+## 3. 自动检查（本地可复现）
+
+- [ ] `python tools/generate_third_party_notices.py --check` 通过。
+- [ ] `python tools/check_compliance_artifacts.py --repo-only` 通过。
+- [ ] `python tools/generate_sbom.py --version <version> --output dist/tuneunseal-sbom-<version>.cdx.json` 生成成功，且 `--check` 检查同一路径通过；SBOM 中无已移除依赖。
+- [ ] `cargo test --workspace` 与 `cargo build -p tuneunseal-app` 通过。
+- [ ] `bash -n packaging/*.sh`、PowerShell 语法解析、`actionlint`、`shellcheck -S warning packaging/*.sh`、`bash packaging/test-release-scripts.sh`（当前 187 项断言）通过。
+- [ ] `cargo deny check licenses bans sources` 通过（CI `license-policy` job；本地未安装时以 CI 结果为准并记录）。
+
+## 4. 签名、公证与过渡策略
+
+- [ ] 确认 Windows Authenticode 与 macOS Developer ID/公证凭证是否已配置到仓库 secrets：
+  - Windows：`TUNEUNSEAL_WIN_SIGN_CERT_B64`、`TUNEUNSEAL_WIN_SIGN_CERT_PASSWORD`（可选 `TUNEUNSEAL_SIGN_TIMESTAMP_URL`）。
+  - macOS：`TUNEUNSEAL_MACOS_CERT_P12_B64`、`TUNEUNSEAL_MACOS_CERT_PASSWORD`、`TUNEUNSEAL_MACOS_SIGN_IDENTITY`、`TUNEUNSEAL_MACOS_NOTARY_APPLE_ID`、`TUNEUNSEAL_MACOS_NOTARY_TEAM_ID`、`TUNEUNSEAL_MACOS_NOTARY_PASSWORD`。
+- [ ] 若凭证已配置：确认构建日志与 `dist/SIGNING_STATUS-windows.txt` / `dist/SIGNING_STATUS-macos.txt` 均为 `SIGNING_STATUS: signed`，`verify-windows.ps1 -RequireSigned`/`TUNEUNSEAL_REQUIRE_SIGNING=1` 与 `verify-macos.sh` 的签名/公证校验通过。
+- [ ] 若凭证未配置：确认构建产物附带 `SIGNING_STATUS: blocked` 阻塞说明，Release 正文如实说明**未签名/未公证**，且应用保持过渡策略 `AUTO_INSTALL_ENABLED = false`（安装确认弹层仅允许打开下载目录并手动校验，不执行自动安装）。
+- [ ] 发布说明不宣称已完成未实际执行的签名、公证或上架。
+
+## 5. 打包与 CI 发布
+
+- [ ] `Package` 工作流 `preflight` 通过，目标 tag 等于 `v<version>`。
+- [ ] `windows`、`linux`、`macos`、`sbom` 全部成功；各平台 artifact 包含安装包、`SHA256SUMS-*.txt`、SBOM 与 8 份合规文件，Windows/macOS 另含 `SIGNING_STATUS-*.txt`。
+- [ ] `compliance` 通过：`node tools/scan-sensitive.mjs artifacts release-assets` 与 `python tools/check_compliance_artifacts.py --release-assets release-assets --version <version>` 无错误。
+- [ ] 仓库 Settings → Environments 中 `release` 已配置 required reviewers；`publish` job 仅在 `workflow_dispatch` + `publish=true` + 匹配 tag + `yyn0210/tuneunseal` 时运行。**禁止通过推送 tag 自动发布**；推送 tag 只做构建与校验。
+- [ ] `publish` 等待并完成人工审批后，确认 Release 资产包含三平台安装包（macOS universal 或 dual 成对）、统一 `SHA256SUMS.txt`（覆盖安装包、SBOM 与 8 份合规文件）、SBOM 与 8 份合规文件；发布前按需检查 draft/Release 说明与资产清单。
+- [ ] 抽查 `SHA256SUMS.txt` 与 GitHub Release digest 一致；Release 正文包含合规文件/SBOM 列表、签名状态与过渡策略提示、`tuneunseal.update.v2` 说明及文档链接。
+
+## 6. 自动更新清单（如本次另行部署）
+
+- [ ] 清单 schema 为 `tuneunseal.update.v2`，仅使用 HTTPS 更新地址，客户端无默认更新地址且默认关闭自动检查。
+- [ ] 使用离线保存的发布私钥通过 `python tools/sign-update-manifest.py` 签名；私钥不进入仓库、CI 日志或 Release 资产，公钥指纹与 `SECURITY.md` 记录一致。
+- [ ] 清单包含 `version`、`url`、`sha256`、`size`、`key_id`、`signature`；版本号高于当前版本（降级会被客户端拒绝），安装包大小与 SHA-256 与已发布资产一致。
+- [ ] 在 Windows/macOS 上按安装包签名校验要求验证通过；凭证未就绪时保持自动安装关闭，由用户手动校验安装。
+
+## 7. 发布后
+
+- [ ] 记录发布 tag、工作流运行链接、Release 链接、签名状态、SBOM 校验结果与已知遗留项（例如未配置的签名凭证、更新签名私钥托管核验、历史镜像缓存清理与第三方凭据轮换状态）。
+- [ ] 若需要撤回发布，不直接删除 Release 资产；按内部发布管理流程处理并通知用户。

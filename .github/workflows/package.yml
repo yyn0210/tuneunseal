@@ -1,0 +1,457 @@
+name: Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      macos_mode:
+        description: "macOS architecture strategy (universal via lipo, or dual arm64 + x64 dmg)"
+        required: true
+        default: universal
+        type: choice
+        options:
+          - universal
+          - dual
+      publish:
+        description: "Publish a GitHub Release after manual approval (only allowed on a matching v<version> tag; tag pushes never publish)"
+        required: true
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Validate release tag, version and compliance files
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      tag: ${{ steps.validate.outputs.tag }}
+      prerelease: ${{ steps.validate.outputs.prerelease }}
+      publish: ${{ steps.validate.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate tag / version consistency and publish intent
+        id: validate
+        env:
+          PUBLISH_INPUT: ${{ github.event.inputs.publish || 'false' }}
+        run: ./packaging/release-preflight.sh --root .
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch Cargo dependencies
+        run: cargo fetch --locked
+
+      - name: Verify third-party notices are current
+        run: python3 tools/generate_third_party_notices.py --check
+
+      - name: Verify required compliance files exist
+        run: python3 tools/check_compliance_artifacts.py --repo-only
+
+      - name: Scan public source for removed capabilities and secrets
+        run: node tools/scan-sensitive.mjs source
+
+  sbom:
+    name: Generate and verify CycloneDX SBOM
+    runs-on: ubuntu-latest
+    needs: preflight
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch Cargo dependencies
+        run: cargo fetch --locked
+
+      - name: Generate SBOM and verify deterministic regeneration
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          SBOM="dist/tuneunseal-sbom-$RELEASE_VERSION.cdx.json"
+          python3 tools/generate_sbom.py --version "$RELEASE_VERSION" --output "$SBOM"
+          python3 tools/generate_sbom.py --version "$RELEASE_VERSION" --output "$SBOM" --check
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TuneUnseal-sbom
+          path: dist/tuneunseal-sbom-*.cdx.json
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64 installer
+    runs-on: windows-latest
+    needs: preflight
+    defaults:
+      run:
+        shell: powershell
+    env:
+      WIN_SIGN_CERT_B64: ${{ secrets.TUNEUNSEAL_WIN_SIGN_CERT_B64 }}
+      TUNEUNSEAL_REQUIRE_SIGNING: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: package-windows
+
+      - name: Fetch Cargo dependencies for all targets (SBOM metadata)
+        run: cargo fetch --locked
+
+      - name: Install Inno Setup 6
+        shell: powershell
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) was not installed" }
+          Write-Host "ISCC=$iscc"
+
+      - name: Prepare optional Authenticode certificate
+        if: env.WIN_SIGN_CERT_B64 != ''
+        shell: powershell
+        env:
+          TUNEUNSEAL_SIGN_CERT_PASSWORD: ${{ secrets.TUNEUNSEAL_WIN_SIGN_CERT_PASSWORD }}
+        run: |
+          $certPath = Join-Path $env:RUNNER_TEMP 'tuneunseal-sign.pfx'
+          [System.IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WIN_SIGN_CERT_B64))
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "TUNEUNSEAL_SIGN_CERT_PFX=$certPath`n", $utf8NoBom)
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "TUNEUNSEAL_REQUIRE_SIGNING=1`n", $utf8NoBom)
+
+      - name: Build installer (optional signing hook; emits explicit blocker when cert absent)
+        shell: powershell
+        env:
+          TUNEUNSEAL_SIGN_CERT_PASSWORD: ${{ secrets.TUNEUNSEAL_WIN_SIGN_CERT_PASSWORD }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./packaging/build-windows.ps1
+
+      - name: Verify installer (silent install, CLI, uninstall, signing state)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./packaging/verify-windows.ps1 -Install
+
+      - name: Scan Windows artifacts for removed capabilities and secrets
+        shell: powershell
+        run: node tools/scan-sensitive.mjs artifacts dist target/release/tuneunseal.exe
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TuneUnseal-windows-x64
+          path: |
+            dist/TuneUnseal-*-Setup.exe
+            dist/SHA256SUMS-windows.txt
+            dist/SIGNING_STATUS-windows.txt
+            dist/tuneunseal-sbom-*.cdx.json
+            dist/LICENSE
+            dist/NOTICE
+            dist/THIRD_PARTY_NOTICES.md
+            dist/PRIVACY.md
+            dist/TERMS.md
+            dist/COPYRIGHT.md
+            dist/TAKEDOWN.md
+            dist/SECURITY.md
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64 packages
+    runs-on: ubuntu-22.04
+    needs: preflight
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: package-linux
+
+      - name: Fetch Cargo dependencies for all targets (SBOM metadata)
+        run: cargo fetch --locked
+
+      - name: Install build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang \
+            libasound2-dev libfontconfig1-dev libfreetype6-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcursor-dev libxrandr-dev libxi-dev \
+            libvulkan-dev libegl1-mesa-dev libgl1-mesa-dev \
+            dpkg-dev desktop-file-utils
+
+      - name: Build Linux packages
+        run: ./packaging/build-linux.sh
+
+      - name: Verify Linux packages (dpkg-deb, ldd, CLI, install)
+        run: ./packaging/verify-linux.sh --install
+
+      - name: Scan Linux artifacts for removed capabilities and secrets
+        run: node tools/scan-sensitive.mjs artifacts dist target/release/tuneunseal target/package/linux
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TuneUnseal-linux-x86_64
+          path: |
+            dist/TuneUnseal-*-linux-x86_64.deb
+            dist/TuneUnseal-*-linux-x86_64.tar.gz
+            dist/SHA256SUMS-linux.txt
+            dist/tuneunseal-sbom-*.cdx.json
+            dist/LICENSE
+            dist/NOTICE
+            dist/THIRD_PARTY_NOTICES.md
+            dist/PRIVACY.md
+            dist/TERMS.md
+            dist/COPYRIGHT.md
+            dist/TAKEDOWN.md
+            dist/SECURITY.md
+          if-no-files-found: error
+
+  macos:
+    name: macOS dmg
+    # macos-14 was retired on 2026-11-02. GitHub-hosted macOS arm64 runners can
+    # sit queued for 15 minutes and be cancelled under capacity pressure, so use
+    # the supported Intel image; build-macos.sh still cross-builds arm64 + x86_64
+    # into a universal dmg and verify-macos.sh validates both slices.
+    runs-on: macos-15-intel
+    needs: preflight
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      TUNEUNSEAL_MACOS_MODE: ${{ github.event.inputs.macos_mode || 'universal' }}
+      MACOS_CERT_P12_B64: ${{ secrets.TUNEUNSEAL_MACOS_CERT_P12_B64 }}
+      MACOS_CERT_PASSWORD: ${{ secrets.TUNEUNSEAL_MACOS_CERT_PASSWORD }}
+      MACOS_SIGN_IDENTITY: ${{ secrets.TUNEUNSEAL_MACOS_SIGN_IDENTITY }}
+      MACOS_NOTARY_APPLE_ID: ${{ secrets.TUNEUNSEAL_MACOS_NOTARY_APPLE_ID }}
+      MACOS_NOTARY_TEAM_ID: ${{ secrets.TUNEUNSEAL_MACOS_NOTARY_TEAM_ID }}
+      MACOS_NOTARY_PASSWORD: ${{ secrets.TUNEUNSEAL_MACOS_NOTARY_PASSWORD }}
+      TUNEUNSEAL_REQUIRE_SIGNING: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with both macOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: package-macos
+
+      - name: Fetch Cargo dependencies for all targets (SBOM metadata)
+        run: cargo fetch --locked
+
+      - name: Prepare optional Developer ID certificate and notary profile
+        if: env.MACOS_CERT_P12_B64 != '' && env.MACOS_CERT_PASSWORD != '' && env.MACOS_SIGN_IDENTITY != '' && env.MACOS_NOTARY_APPLE_ID != '' && env.MACOS_NOTARY_TEAM_ID != '' && env.MACOS_NOTARY_PASSWORD != ''
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/tuneunseal-signing.keychain-db"
+          keychain_password="$(openssl rand -base64 32)"
+          cert_path="$RUNNER_TEMP/tuneunseal-signing.p12"
+          CERT_PATH="$cert_path" python3 - <<'PY'
+          import base64, os
+          with open(os.environ["CERT_PATH"], "wb") as f:
+              f.write(base64.b64decode(os.environ["MACOS_CERT_P12_B64"]))
+          PY
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$cert_path" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          existing_keychains=()
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then
+              existing_keychains+=("$line")
+            fi
+          done < <(security list-keychains -d user | tr -d '"')
+          security list-keychains -d user -s "$keychain" "${existing_keychains[@]}"
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain"
+          xcrun notarytool store-credentials "tuneunseal-notary" \
+            --apple-id "$MACOS_NOTARY_APPLE_ID" \
+            --team-id "$MACOS_NOTARY_TEAM_ID" \
+            --password "$MACOS_NOTARY_PASSWORD" \
+            --keychain "$keychain"
+          {
+            echo "TUNEUNSEAL_MACOS_SIGN_IDENTITY=$MACOS_SIGN_IDENTITY"
+            echo "TUNEUNSEAL_MACOS_NOTARY_PROFILE=tuneunseal-notary"
+            echo "TUNEUNSEAL_MACOS_KEYCHAIN=$keychain"
+            echo "TUNEUNSEAL_REQUIRE_SIGNING=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Build macOS app and dmg (optional Developer ID/notary hook; explicit blocker when credentials absent)
+        run: ./packaging/build-macos.sh
+
+      - name: Verify macOS dmg (plist, lipo, codesign/notarization, hdiutil)
+        run: ./packaging/verify-macos.sh
+
+      - name: Scan macOS artifacts for removed capabilities and secrets
+        run: node tools/scan-sensitive.mjs artifacts dist target/package/macos
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TuneUnseal-macos
+          path: |
+            dist/TuneUnseal-*-macos-*.dmg
+            dist/SHA256SUMS-macos.txt
+            dist/SIGNING_STATUS-macos.txt
+            dist/tuneunseal-sbom-*.cdx.json
+            dist/LICENSE
+            dist/NOTICE
+            dist/THIRD_PARTY_NOTICES.md
+            dist/PRIVACY.md
+            dist/TERMS.md
+            dist/COPYRIGHT.md
+            dist/TAKEDOWN.md
+            dist/SECURITY.md
+          if-no-files-found: error
+
+  compliance:
+    name: SBOM and compliance scan
+    runs-on: ubuntu-latest
+    needs:
+      - preflight
+      - windows
+      - linux
+      - macos
+      - sbom
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch Cargo dependencies
+        run: cargo fetch --locked
+
+      - name: Download platform artifacts and SBOM
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: TuneUnseal-*
+          merge-multiple: false
+
+      - name: Verify required legal files were packaged into every platform artifact
+        run: |
+          set -euo pipefail
+          for platform in TuneUnseal-windows-x64 TuneUnseal-linux-x86_64 TuneUnseal-macos; do
+            for legal in LICENSE NOTICE THIRD_PARTY_NOTICES.md PRIVACY.md TERMS.md COPYRIGHT.md TAKEDOWN.md SECURITY.md; do
+              [ -s "artifacts/$platform/$legal" ] || { echo "错误：平台 artifact $platform 缺少合规文件 $legal" >&2; exit 1; }
+            done
+          done
+
+      - name: Assemble release bundle without cross-artifact filename collisions
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp artifacts/TuneUnseal-windows-x64/TuneUnseal-*-Setup.exe artifacts/TuneUnseal-windows-x64/SHA256SUMS-windows.txt artifacts/TuneUnseal-windows-x64/SIGNING_STATUS-windows.txt release-assets/
+          cp artifacts/TuneUnseal-linux-x86_64/TuneUnseal-*-linux-x86_64.deb artifacts/TuneUnseal-linux-x86_64/TuneUnseal-*-linux-x86_64.tar.gz artifacts/TuneUnseal-linux-x86_64/SHA256SUMS-linux.txt release-assets/
+          cp artifacts/TuneUnseal-macos/TuneUnseal-*-macos-*.dmg artifacts/TuneUnseal-macos/SHA256SUMS-macos.txt artifacts/TuneUnseal-macos/SIGNING_STATUS-macos.txt release-assets/
+          cp "artifacts/TuneUnseal-sbom/tuneunseal-sbom-$RELEASE_VERSION.cdx.json" release-assets/
+          # Legal files are identical across platform artifacts except for checkout
+          # line endings. Copy the canonical LF copies from the repo checkout so
+          # the release asset is deterministic; merging all platform artifacts
+          # into one directory races concurrent extractions writing the same
+          # filename and can corrupt THIRD_PARTY_NOTICES.md.
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md PRIVACY.md TERMS.md COPYRIGHT.md TAKEDOWN.md SECURITY.md release-assets/
+
+      - name: Verify collected SBOM is deterministic
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: python3 tools/generate_sbom.py --version "$RELEASE_VERSION" --output "release-assets/tuneunseal-sbom-$RELEASE_VERSION.cdx.json" --check
+
+      - name: Scan merged artifacts for removed capabilities and secrets
+        run: node tools/scan-sensitive.mjs artifacts release-assets
+
+      - name: Verify release artifact compliance
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: python3 tools/check_compliance_artifacts.py --release-assets release-assets --version "$RELEASE_VERSION"
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: TuneUnseal-release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Approve and publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - preflight
+      - windows
+      - linux
+      - macos
+      - sbom
+      - compliance
+    # Publishing is never triggered by a tag push. It requires an explicit
+    # workflow_dispatch with publish=true on a matching tag and manual approval
+    # of the protected `release` environment configured in repository settings.
+    if: >
+      github.event_name == 'workflow_dispatch' &&
+      needs.preflight.outputs.publish == 'true' &&
+      github.repository == 'yyn0210/tuneunseal' &&
+      github.ref_type == 'tag' &&
+      needs.preflight.outputs.tag == github.ref_name
+    environment: release
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: TuneUnseal-release-bundle
+          path: release-assets
+
+      - name: Scan merged release artifacts for removed capabilities and secrets
+        run: node tools/scan-sensitive.mjs artifacts release-assets
+
+      - name: Stage, verify and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          ./packaging/release.sh \
+            --version "$RELEASE_VERSION" \
+            --tag "$RELEASE_TAG" \
+            --assets-dir release-assets \
+            --repo "$TARGET_REPO"

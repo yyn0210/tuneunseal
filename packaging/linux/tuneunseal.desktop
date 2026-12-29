@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=TuneUnseal
+Comment=Cross-platform desktop music player
+Comment[zh_CN]=跨平台桌面音乐播放器
+Exec=tuneunseal %U
+Icon=tuneunseal
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupNotify=true
+StartupWMClass=tuneunseal
+Keywords=music;player;audio;lyrics;

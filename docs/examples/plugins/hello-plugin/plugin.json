@@ -1,0 +1,47 @@
+{
+  "schema": "tuneunseal.plugin.v2",
+  "id": "example.hello",
+  "name": "Hello 示例",
+  "version": "1.0.0",
+  "api_version": 2,
+  "min_app_version": "0.6.0",
+  "description": "无害示例插件：演示声明式界面、配置表单与插件 CLI，不访问网络，不读写文件。",
+  "author": "TuneUnseal",
+  "license": "MIT",
+  "capabilities": ["ui", "cli"],
+  "entry": "plugin.wasm",
+  "permissions": {
+    "network_hosts": [],
+    "file_read": false,
+    "file_write": false
+  },
+  "ui": {
+    "placement": "tools.page",
+    "title": "Hello 示例",
+    "page": {
+      "actions": [
+        {
+          "id": "greet",
+          "label": "生成问候",
+          "method": "greet",
+          "description": "按配置的问候语与重复次数生成一条问候"
+        }
+      ]
+    },
+    "config": {
+      "title": "Hello 设置",
+      "properties": {
+        "greeting": { "type": "string", "title": "问候语", "default": "你好", "placeholder": "例如：你好" },
+        "repeat": { "type": "number", "title": "重复次数", "default": 1, "minimum": 1, "maximum": 5 },
+        "loud": { "type": "boolean", "title": "大写输出", "default": false },
+        "style": { "type": "enum", "title": "样式", "enum": ["plain", "bracket"], "default": "plain" }
+      },
+      "required": ["greeting"]
+    }
+  },
+  "cli": {
+    "commands": [
+      { "name": "hello", "description": "运行 Hello 示例插件", "method": "cli.hello" }
+    ]
+  }
+}

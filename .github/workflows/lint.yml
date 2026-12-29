@@ -1,0 +1,78 @@
+name: Lint
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static-checks:
+    name: actionlint, shellcheck, notices, SBOM and release script tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Install actionlint
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Cargo dependencies
+        run: cargo fetch --locked
+
+      - name: Check third-party notices are up to date
+        run: python3 tools/generate_third_party_notices.py --check
+
+      - name: Generate SBOM and verify deterministic regeneration
+        run: |
+          python3 tools/generate_sbom.py
+          python3 tools/generate_sbom.py --check
+
+      - name: Check required compliance files and disclaimers
+        run: python3 tools/check_compliance_artifacts.py --repo-only
+
+      - name: Scan public source for removed capabilities and secrets
+        run: node tools/scan-sensitive.mjs source
+
+      - name: Run actionlint
+        run: actionlint -color -verbose
+
+      - name: Run shellcheck
+        run: |
+          shellcheck --version
+          shellcheck -S warning packaging/*.sh
+
+      - name: Run release script regression tests
+        run: |
+          bash --version
+          bash packaging/test-release-scripts.sh
+
+  license-policy:
+    name: cargo-deny license and dependency policy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Fetch Cargo dependencies
+        run: cargo fetch --locked
+
+      - name: Check licenses, banned crates and sources
+        run: cargo deny check licenses bans sources

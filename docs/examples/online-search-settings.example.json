@@ -1,0 +1,5 @@
+{
+  "online_sources": ["alpha", "beta", "gamma"],
+  "online_sources_set": true,
+  "online_limit": 20
+}

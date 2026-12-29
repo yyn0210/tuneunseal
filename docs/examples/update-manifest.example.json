@@ -1,0 +1,10 @@
+{
+  "schema": "tuneunseal.update.v2",
+  "version": "0.7.0",
+  "notes": "示例更新清单（0.7.0）：演示 Ed25519 签名格式，发布时由 tools/sign-update-manifest.py 生成。",
+  "url": "https://downloads.example.com/tuneunseal/TuneUnseal-0.7.0-Setup.exe",
+  "sha256": "2f8c1d0e7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d",
+  "size": 52428800,
+  "key_id": "tuneunseal-release-2026",
+  "signature": "1cfe3acebfc1b977949ff2944d2861fa137e0e9e93656e56ac0481e21f64379c3228ac08c270a8c17d33392dfc1d19961ff30157631a1d4593fd61ae54634802"
+}

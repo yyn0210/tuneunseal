@@ -1,0 +1,17 @@
+[package]
+name = "tuneunseal-hello-plugin"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# Standalone example: do not join the repository's Cargo workspace.
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
