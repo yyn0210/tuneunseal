@@ -1,9 +1,9 @@
 //! Pure UI state types, shortcut resolution and formatting helpers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
-use tuneunseal_core::online::OnlineTrack;
+use tuneunseal_core::online::{HiddenReason, OnlineTrack};
 use tuneunseal_core::plugins::{
     FileGrant, GrantMode, PermissionRequest, PluginGrants, PluginManifest, UiConfigSchema,
 };
@@ -347,6 +347,11 @@ pub fn resolve_shortcut(
     if alt {
         return None;
     }
+    if text_input_focused {
+        // While a text field is focused only Escape is global; all other
+        // shortcuts belong to text editing (including Ctrl+O / Ctrl+F / Ctrl+L).
+        return (key == "escape").then_some(Shortcut::Escape);
+    }
     if ctrl && !shift {
         return match key.as_str() {
             "o" => Some(Shortcut::OpenFolder),
@@ -358,7 +363,7 @@ pub fn resolve_shortcut(
     if key == "escape" {
         return Some(Shortcut::Escape);
     }
-    if text_input_focused || ctrl || shift {
+    if ctrl || shift {
         return None;
     }
     match key.as_str() {
@@ -369,6 +374,11 @@ pub fn resolve_shortcut(
         "down" => Some(Shortcut::VolumeDown),
         _ => None,
     }
+}
+
+/// Whether a non-modified key activates a focused interactive control.
+pub fn is_activation_key(key: &str) -> bool {
+    matches!(key.to_ascii_lowercase().as_str(), "enter" | "space")
 }
 
 /// Format an epoch timestamp (milliseconds) as `YYYY-MM-DD HH:MM:SS UTC`.
@@ -540,6 +550,424 @@ pub fn mini_uses_compact_layout(window_height: f32, status_visible: bool) -> boo
 /// Minimum size for the full layout (normal and immersive lyrics views).
 pub const FULL_MIN_WIDTH: f32 = 1100.0;
 pub const FULL_MIN_HEIGHT: f32 = 700.0;
+
+// ------------------------------------------------------------------ online search UI helpers
+
+/// Main-content width at or above which the online search page uses the
+/// standard layout; narrower widths switch to the compact result table.
+pub const ONLINE_COMPACT_BREAKPOINT: f32 = 720.0;
+/// Content width below which summary/filter labels may wrap.
+pub const ONLINE_FILTER_WRAP_BREAKPOINT: f32 = 560.0;
+
+/// Logical content width available to the online search page.
+pub fn online_content_width(
+    window_width: f32,
+    sidebar_collapsed: bool,
+    drawer_open: bool,
+) -> f32 {
+    let sidebar = if sidebar_collapsed {
+        crate::theme::SIDEBAR_COLLAPSED_WIDTH
+    } else {
+        crate::theme::SIDEBAR_WIDTH
+    };
+    let drawer = if drawer_open {
+        crate::theme::DRAWER_WIDTH
+    } else {
+        0.0
+    };
+    (window_width - sidebar - drawer - crate::theme::PAGE_PADDING_X * 2.0).max(0.0)
+}
+
+/// Whether the online search page should use its compact layout.
+pub fn online_uses_compact_layout(
+    window_width: f32,
+    sidebar_collapsed: bool,
+    drawer_open: bool,
+) -> bool {
+    online_content_width(window_width, sidebar_collapsed, drawer_open) < ONLINE_COMPACT_BREAKPOINT
+}
+
+/// Header select-all checkbox state across the visible playable rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectAllState {
+    None,
+    Partial,
+    All,
+}
+
+pub fn online_select_all_state(
+    selected: &BTreeSet<String>,
+    visible_playable_keys: &[String],
+) -> SelectAllState {
+    if visible_playable_keys.is_empty() {
+        return SelectAllState::None;
+    }
+    let selected_count = visible_playable_keys
+        .iter()
+        .filter(|key| selected.contains(*key))
+        .count();
+    if selected_count == 0 {
+        SelectAllState::None
+    } else if selected_count == visible_playable_keys.len() {
+        SelectAllState::All
+    } else {
+        SelectAllState::Partial
+    }
+}
+
+/// Whether the result toolbar should be rendered. Clearing the keyword input
+/// does not hide the toolbar or clear results; only the submitted search and
+/// its in-flight/results/errors state determine it.
+pub fn online_has_searched(
+    submitted_query: &str,
+    result_count: usize,
+    error_count: usize,
+    searching: bool,
+) -> bool {
+    searching
+        || !submitted_query.trim().is_empty()
+        || result_count > 0
+        || error_count > 0
+}
+
+/// All selected sources failed when no playable row exists and every source
+/// reported an error.
+pub fn online_all_sources_failed(
+    playable_total: usize,
+    error_count: usize,
+    selected_source_count: usize,
+) -> bool {
+    playable_total == 0 && error_count > 0 && error_count >= selected_source_count.max(1)
+}
+
+/// Default expansion of per-source error details after a search completes:
+/// collapsed when playable results exist, expanded when none are playable.
+pub fn online_errors_default_expanded(playable_total: usize, error_count: usize) -> bool {
+    error_count > 0 && playable_total == 0
+}
+
+/// Effective error-detail expansion combining the manual toggle with the
+/// per-search default. `manual` resets to `None` on each new search.
+pub fn online_errors_effective_expanded(
+    manual: Option<bool>,
+    playable_total: usize,
+    error_count: usize,
+) -> bool {
+    if error_count == 0 {
+        return false;
+    }
+    manual.unwrap_or_else(|| online_errors_default_expanded(playable_total, error_count))
+}
+
+/// Whether the completed/searching summary line should be rendered.
+pub fn online_summary_visible(
+    searching: bool,
+    all_sources_failed: bool,
+    playable_total: usize,
+    hidden_total: usize,
+    show_hidden: bool,
+    error_count: usize,
+) -> bool {
+    if searching {
+        return true;
+    }
+    if all_sources_failed {
+        return false;
+    }
+    if playable_total > 0 {
+        return true;
+    }
+    if hidden_total > 0 {
+        return show_hidden;
+    }
+    error_count > 0
+}
+
+/// Plugin availability baseline for the online search page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnlinePluginAvailability {
+    Ready,
+    NotInstalled,
+    DisabledOrInvalid,
+}
+
+pub fn online_plugin_availability(
+    valid_enabled_online: usize,
+    installed_online: usize,
+    invalid_online: usize,
+) -> OnlinePluginAvailability {
+    if valid_enabled_online > 0 {
+        OnlinePluginAvailability::Ready
+    } else if installed_online == 0 && invalid_online == 0 {
+        OnlinePluginAvailability::NotInstalled
+    } else {
+        OnlinePluginAvailability::DisabledOrInvalid
+    }
+}
+
+/// Format the download-directory hint with only the final directory name.
+pub fn online_download_dir_hint(path: &Path) -> String {
+    let display = path.to_string_lossy();
+    let trimmed = display.trim_end_matches(['\\', '/']);
+    let leaf = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(trimmed);
+    if leaf.is_empty() {
+        return "下载到：…".to_string();
+    }
+    let sep = if display.contains('\\') {
+        '\\'
+    } else if display.contains('/') {
+        '/'
+    } else {
+        '\\'
+    };
+    format!("下载到：…{sep}{leaf}")
+}
+
+/// Unified empty/loading/result state chosen for the result panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnlineResultState {
+    Searching,
+    AllFailed,
+    FilterNoHit,
+    AllHidden,
+    NoResult,
+}
+
+pub fn online_result_state(
+    searching: bool,
+    all_failed: bool,
+    filter_active: bool,
+    visible_rows: usize,
+    playable_total: usize,
+    hidden_total: usize,
+    show_hidden: bool,
+) -> OnlineResultState {
+    if searching {
+        OnlineResultState::Searching
+    } else if all_failed {
+        OnlineResultState::AllFailed
+    } else if filter_active && visible_rows == 0 {
+        OnlineResultState::FilterNoHit
+    } else if playable_total == 0 && hidden_total > 0 && !show_hidden {
+        OnlineResultState::AllHidden
+    } else {
+        OnlineResultState::NoResult
+    }
+}
+
+/// Visual tone for inline row status badges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnlineBadgeTone {
+    Neutral,
+    Progress,
+    Success,
+    Failure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlineRowBadge {
+    pub text: String,
+    pub tone: OnlineBadgeTone,
+}
+
+/// Up to two inline status badges in priority order.
+pub fn online_row_badges(
+    downloading_audio: bool,
+    download_state: Option<&OnlineDownloadState>,
+    pending_link: bool,
+    hidden_reason: Option<HiddenReason>,
+) -> Vec<OnlineRowBadge> {
+    let mut badges = Vec::new();
+    let mut push = |text: &str, tone: OnlineBadgeTone| {
+        if badges.len() < 2 {
+            badges.push(OnlineRowBadge {
+                text: text.to_string(),
+                tone,
+            });
+        }
+    };
+    if downloading_audio {
+        push("获取音频中…", OnlineBadgeTone::Progress);
+    }
+    if matches!(download_state, Some(OnlineDownloadState::Downloading)) {
+        push("下载中…", OnlineBadgeTone::Progress);
+    }
+    if pending_link {
+        push("获取直链中…", OnlineBadgeTone::Neutral);
+    }
+    if matches!(download_state, Some(OnlineDownloadState::Failed(_))) {
+        push("下载失败", OnlineBadgeTone::Failure);
+    }
+    if matches!(download_state, Some(OnlineDownloadState::Downloaded(_))) {
+        push("已下载", OnlineBadgeTone::Success);
+    }
+    if !pending_link {
+        if let Some(reason) = hidden_reason {
+            push(reason.label(), OnlineBadgeTone::Neutral);
+        }
+    }
+    badges
+}
+
+pub fn online_duration_text(duration_ms: u64) -> String {
+    if duration_ms == 0 {
+        "—".to_string()
+    } else {
+        format_ms(duration_ms)
+    }
+}
+
+pub fn online_quality_text(format: &str, size_bytes: u64) -> String {
+    let format = format.trim();
+    let size = tuneunseal_core::online::format_size_text(size_bytes);
+    let format_text = if format.is_empty() {
+        "—".to_string()
+    } else {
+        format.to_ascii_uppercase()
+    };
+    let size_text = if size.is_empty() { "—".to_string() } else { size };
+    if format.is_empty() && size_text == "—" {
+        "—".to_string()
+    } else {
+        format!("{format_text} · {size_text}")
+    }
+}
+
+pub fn online_artist_text(artist: &str) -> String {
+    let trimmed = artist.trim();
+    if trimmed.is_empty() {
+        "未知歌手".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn online_album_text(album: &str) -> String {
+    let trimmed = album.trim();
+    if trimmed.is_empty() {
+        "未知专辑".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn online_track_subtitle(track: &OnlineTrack, compact: bool) -> String {
+    let artist = online_artist_text(&track.artist);
+    let album = online_album_text(&track.album);
+    if compact {
+        let format = track.format.trim();
+        let format_text = if format.is_empty() {
+            "—".to_string()
+        } else {
+            format.to_ascii_uppercase()
+        };
+        let size = tuneunseal_core::online::format_size_text(track.size_bytes);
+        let size_text = if size.is_empty() { "—".to_string() } else { size };
+        format!("{artist} · {album} · {format_text} · {size_text}")
+    } else {
+        format!("{artist} · {album}")
+    }
+}
+
+/// Focus handle keys for online search controls (cached by `TuneUnsealApp`).
+pub const ONLINE_FOCUS_QUERY: &str = "query";
+pub const ONLINE_FOCUS_SEARCH: &str = "search";
+pub const ONLINE_FOCUS_SETTINGS: &str = "settings";
+pub const ONLINE_FOCUS_LIMIT_DEC: &str = "limit-dec";
+pub const ONLINE_FOCUS_LIMIT_INC: &str = "limit-inc";
+pub const ONLINE_FOCUS_FILTER: &str = "filter";
+pub const ONLINE_FOCUS_FILTER_CLEAR: &str = "filter-clear";
+pub const ONLINE_FOCUS_SHOW_HIDDEN: &str = "show-hidden";
+pub const ONLINE_FOCUS_DOWNLOAD_SELECTED: &str = "download-selected";
+pub const ONLINE_FOCUS_SELECT_ALL: &str = "select-all";
+pub const ONLINE_FOCUS_ERRORS_TOGGLE: &str = "errors-toggle";
+pub const ONLINE_FOCUS_GOTO_PLUGINS: &str = "goto-plugins";
+pub const ONLINE_FOCUS_STATE_CLEAR_FILTER: &str = "state-clear-filter";
+pub const ONLINE_FOCUS_STATE_SHOW_HIDDEN: &str = "state-show-hidden";
+
+pub fn online_focus_source_key(source_id: &str) -> String {
+    format!("source:{source_id}")
+}
+
+pub fn online_focus_row_check_key(track_key: &str) -> String {
+    format!("row-check:{track_key}")
+}
+
+pub fn online_focus_row_play_key(track_key: &str) -> String {
+    format!("row-play:{track_key}")
+}
+
+pub fn online_focus_row_download_key(track_key: &str) -> String {
+    format!("row-download:{track_key}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlineFocusRow {
+    pub track_key: String,
+    pub has_download: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnlineFocusOrderInput {
+    pub plugin_ready: bool,
+    pub has_toolbar: bool,
+    pub settings_expanded: bool,
+    pub source_ids: Vec<String>,
+    pub has_selection_row: bool,
+    pub show_error_toggle: bool,
+    pub table_visible: bool,
+    pub rows: Vec<OnlineFocusRow>,
+    pub state_action: Option<String>,
+}
+
+/// Ordered Tab focus keys for the online search page. Disabled controls stay
+/// in the order for discoverability; views ignore activation on them.
+pub fn online_focus_order(input: &OnlineFocusOrderInput) -> Vec<String> {
+    let mut order = Vec::new();
+    if !input.plugin_ready {
+        order.push(ONLINE_FOCUS_GOTO_PLUGINS.to_string());
+        return order;
+    }
+    order.push(ONLINE_FOCUS_QUERY.to_string());
+    order.push(ONLINE_FOCUS_SEARCH.to_string());
+    order.push(ONLINE_FOCUS_SETTINGS.to_string());
+    if input.settings_expanded {
+        for id in &input.source_ids {
+            order.push(online_focus_source_key(id));
+        }
+        order.push(ONLINE_FOCUS_LIMIT_DEC.to_string());
+        order.push(ONLINE_FOCUS_LIMIT_INC.to_string());
+    }
+    if input.has_toolbar {
+        order.push(ONLINE_FOCUS_FILTER.to_string());
+        order.push(ONLINE_FOCUS_FILTER_CLEAR.to_string());
+        order.push(ONLINE_FOCUS_SHOW_HIDDEN.to_string());
+        if input.has_selection_row {
+            order.push(ONLINE_FOCUS_DOWNLOAD_SELECTED.to_string());
+        }
+        if input.show_error_toggle {
+            order.push(ONLINE_FOCUS_ERRORS_TOGGLE.to_string());
+        }
+        if input.table_visible {
+            order.push(ONLINE_FOCUS_SELECT_ALL.to_string());
+            for row in &input.rows {
+                order.push(online_focus_row_check_key(&row.track_key));
+                order.push(online_focus_row_play_key(&row.track_key));
+                if row.has_download {
+                    order.push(online_focus_row_download_key(&row.track_key));
+                }
+            }
+        }
+        if let Some(action) = &input.state_action {
+            order.push(action.clone());
+        }
+    }
+    order
+}
 
 /// Per-row download state for the current online search generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1023,14 +1451,255 @@ mod tests {
         assert_eq!(resolve_shortcut("up", false, false, false, false), Some(Shortcut::VolumeUp));
         assert_eq!(resolve_shortcut("down", false, false, false, false), Some(Shortcut::VolumeDown));
         assert_eq!(resolve_shortcut("o", true, false, false, false), Some(Shortcut::OpenFolder));
-        assert_eq!(resolve_shortcut("O", true, false, false, true), Some(Shortcut::OpenFolder));
-        assert_eq!(resolve_shortcut("f", true, false, false, true), Some(Shortcut::FocusSearch));
-        assert_eq!(resolve_shortcut("l", true, false, false, true), Some(Shortcut::ToggleLyrics));
+        assert_eq!(resolve_shortcut("O", true, false, false, false), Some(Shortcut::OpenFolder));
+        assert_eq!(resolve_shortcut("f", true, false, false, false), Some(Shortcut::FocusSearch));
+        assert_eq!(resolve_shortcut("l", true, false, false, false), Some(Shortcut::ToggleLyrics));
+        // Text inputs keep Ctrl+O / Ctrl+F / Ctrl+L for editing/navigation.
+        assert_eq!(resolve_shortcut("o", true, false, false, true), None);
+        assert_eq!(resolve_shortcut("f", true, false, false, true), None);
+        assert_eq!(resolve_shortcut("l", true, false, false, true), None);
         assert_eq!(resolve_shortcut("escape", false, false, false, true), Some(Shortcut::Escape));
         assert_eq!(resolve_shortcut("escape", false, false, false, false), Some(Shortcut::Escape));
         assert_eq!(resolve_shortcut("space", true, false, false, false), None);
         assert_eq!(resolve_shortcut("a", false, false, false, false), None);
         assert_eq!(resolve_shortcut("f", false, true, false, false), None);
+        assert!(is_activation_key("enter"));
+        assert!(is_activation_key("Space"));
+        assert!(!is_activation_key("a"));
+    }
+
+    #[test]
+    fn online_layout_width_and_compact_breakpoint() {
+        assert!((online_content_width(1920.0, false, false) - 1628.0).abs() < 0.01);
+        assert!(!online_uses_compact_layout(1920.0, false, false));
+        assert!(!online_uses_compact_layout(1920.0, false, true));
+        assert!((online_content_width(1280.0, false, true) - 668.0).abs() < 0.01);
+        assert!(online_uses_compact_layout(1280.0, false, true));
+        assert!(!online_uses_compact_layout(1280.0, false, false));
+        assert!((online_content_width(1100.0, false, true) - 488.0).abs() < 0.01);
+        assert!(online_uses_compact_layout(1100.0, false, true));
+        assert!(!online_uses_compact_layout(1100.0, false, false));
+        assert!(ONLINE_FILTER_WRAP_BREAKPOINT < ONLINE_COMPACT_BREAKPOINT);
+    }
+
+    #[test]
+    fn online_select_all_state_is_tri_state() {
+        let empty: BTreeSet<String> = BTreeSet::new();
+        let all = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(online_select_all_state(&empty, &[]), SelectAllState::None);
+        assert_eq!(online_select_all_state(&empty, &all), SelectAllState::None);
+
+        let mut selected = BTreeSet::from(["a".to_string()]);
+        assert_eq!(online_select_all_state(&selected, &all), SelectAllState::Partial);
+        selected.insert("b".to_string());
+        assert_eq!(online_select_all_state(&selected, &all), SelectAllState::All);
+        selected.remove("a");
+        assert_eq!(online_select_all_state(&selected, &all), SelectAllState::Partial);
+    }
+
+    #[test]
+    fn online_toolbar_summary_and_state_priority() {
+        assert!(!online_has_searched("", 0, 0, false));
+        assert!(online_has_searched("晴天", 0, 0, false));
+        assert!(online_has_searched("", 1, 0, false));
+        assert!(online_has_searched("", 0, 1, false));
+        assert!(online_has_searched("", 0, 0, true));
+
+        assert!(online_all_sources_failed(0, 2, 2));
+        assert!(online_all_sources_failed(0, 1, 0));
+        assert!(!online_all_sources_failed(0, 1, 2));
+        assert!(!online_all_sources_failed(1, 2, 2));
+
+        assert!(!online_errors_default_expanded(3, 1));
+        assert!(online_errors_default_expanded(0, 1));
+        assert!(!online_errors_effective_expanded(None, 3, 1));
+        assert!(online_errors_effective_expanded(Some(true), 3, 1));
+        assert!(!online_errors_effective_expanded(Some(false), 0, 1));
+        assert!(!online_errors_effective_expanded(Some(true), 0, 0));
+
+        // All failed / pure no result / all hidden collapsed need no summary.
+        assert!(!online_summary_visible(false, true, 0, 0, false, 2));
+        assert!(!online_summary_visible(false, false, 0, 0, false, 0));
+        assert!(!online_summary_visible(false, false, 0, 4, false, 0));
+        // All-hidden stays summary-free even when some sources failed.
+        assert!(!online_summary_visible(false, false, 0, 4, false, 1));
+        // Partial failure with no playable rows still shows the summary.
+        assert!(online_summary_visible(false, false, 0, 0, false, 1));
+        // All hidden with toggle on shows summary (hidden counts + 0 playable).
+        assert!(online_summary_visible(false, false, 0, 4, true, 0));
+        assert!(online_summary_visible(false, false, 2, 4, false, 0));
+        assert!(online_summary_visible(true, false, 0, 0, false, 0));
+
+        assert_eq!(
+            online_result_state(true, false, false, 0, 0, 0, false),
+            OnlineResultState::Searching
+        );
+        assert_eq!(
+            online_result_state(false, true, true, 0, 0, 0, false),
+            OnlineResultState::AllFailed
+        );
+        assert_eq!(
+            online_result_state(false, false, true, 0, 2, 0, false),
+            OnlineResultState::FilterNoHit
+        );
+        assert_eq!(
+            online_result_state(false, false, false, 0, 0, 3, false),
+            OnlineResultState::AllHidden
+        );
+        assert_eq!(
+            online_result_state(false, false, false, 0, 0, 0, false),
+            OnlineResultState::NoResult
+        );
+        assert_eq!(
+            online_result_state(false, false, false, 3, 0, 3, true),
+            OnlineResultState::NoResult
+        );
+    }
+
+    #[test]
+    fn online_plugin_availability_distinguishes_missing_and_disabled() {
+        assert_eq!(
+            online_plugin_availability(0, 0, 0),
+            OnlinePluginAvailability::NotInstalled
+        );
+        assert_eq!(
+            online_plugin_availability(0, 1, 0),
+            OnlinePluginAvailability::DisabledOrInvalid
+        );
+        assert_eq!(
+            online_plugin_availability(0, 0, 1),
+            OnlinePluginAvailability::DisabledOrInvalid
+        );
+        assert_eq!(
+            online_plugin_availability(2, 2, 0),
+            OnlinePluginAvailability::Ready
+        );
+    }
+
+    #[test]
+    fn online_badges_priority_and_cap() {
+        let downloaded = OnlineDownloadState::Downloaded("a.flac".into());
+        let badges = online_row_badges(true, Some(&downloaded), false, None);
+        assert_eq!(badges.len(), 2);
+        assert_eq!(badges[0].text, "获取音频中…");
+        assert_eq!(badges[0].tone, OnlineBadgeTone::Progress);
+        assert_eq!(badges[1].text, "已下载");
+        assert_eq!(badges[1].tone, OnlineBadgeTone::Success);
+
+        let downloading = OnlineDownloadState::Downloading;
+        let badges = online_row_badges(false, Some(&downloading), true, Some(HiddenReason::NoLink));
+        assert_eq!(badges.len(), 2);
+        assert_eq!(badges[0].text, "下载中…");
+        assert_eq!(badges[1].text, "获取直链中…");
+        assert_eq!(badges[1].tone, OnlineBadgeTone::Neutral);
+
+        let failed = OnlineDownloadState::Failed("boom".into());
+        let badges = online_row_badges(false, Some(&failed), false, Some(HiddenReason::TrialClip));
+        assert_eq!(badges[0].text, "下载失败");
+        assert_eq!(badges[0].tone, OnlineBadgeTone::Failure);
+        assert_eq!(badges[1].text, "仅试听片段");
+        assert_eq!(badges[1].tone, OnlineBadgeTone::Neutral);
+    }
+
+    #[test]
+    fn online_formatting_and_download_hint() {
+        assert_eq!(online_duration_text(0), "—");
+        assert_eq!(online_duration_text(269_000), "4:29");
+        assert_eq!(online_quality_text("", 0), "—");
+        assert_eq!(online_quality_text("flac", 0), "FLAC · —");
+        assert_eq!(online_quality_text("", 1_048_576), "— · 1.00 MB");
+        assert_eq!(online_quality_text("flac", 32 * 1_048_576), "FLAC · 32.00 MB");
+
+        let mut track = OnlineTrack {
+            source_id: "demo".into(),
+            id: "1".into(),
+            title: "晴天".into(),
+            artist: "".into(),
+            album: "".into(),
+            duration_ms: 0,
+            format: "".into(),
+            size_bytes: 0,
+            cover_url: None,
+            stream_url: None,
+            playable: true,
+            hidden_reason: None,
+            plugin_data: None,
+        };
+        assert_eq!(online_track_subtitle(&track, false), "未知歌手 · 未知专辑");
+        assert_eq!(
+            online_track_subtitle(&track, true),
+            "未知歌手 · 未知专辑 · — · —"
+        );
+        track.artist = "周杰伦".into();
+        track.album = "叶惠美".into();
+        track.format = "flac".into();
+        track.size_bytes = 32 * 1_048_576;
+        assert_eq!(online_track_subtitle(&track, false), "周杰伦 · 叶惠美");
+        assert_eq!(
+            online_track_subtitle(&track, true),
+            "周杰伦 · 叶惠美 · FLAC · 32.00 MB"
+        );
+
+        assert_eq!(
+            online_download_dir_hint(Path::new(r"C:\Users\me\Music\TuneUnseal")),
+            r"下载到：…\TuneUnseal"
+        );
+        assert_eq!(
+            online_download_dir_hint(Path::new("/home/me/Music/TuneUnseal/")),
+            "下载到：…/TuneUnseal"
+        );
+    }
+
+    #[test]
+    fn online_focus_order_follows_visual_order() {
+        let mut input = OnlineFocusOrderInput {
+            plugin_ready: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            online_focus_order(&input),
+            vec![ONLINE_FOCUS_GOTO_PLUGINS.to_string()]
+        );
+
+        input.plugin_ready = true;
+        input.settings_expanded = true;
+        input.source_ids = vec!["qq".into(), "kugou".into()];
+        input.has_toolbar = true;
+        input.has_selection_row = true;
+        input.show_error_toggle = true;
+        input.table_visible = true;
+        input.rows = vec![
+            OnlineFocusRow {
+                track_key: "a:1".into(),
+                has_download: true,
+            },
+            OnlineFocusRow {
+                track_key: "b:2".into(),
+                has_download: false,
+            },
+        ];
+        let order = online_focus_order(&input);
+        let expected = vec![
+            ONLINE_FOCUS_QUERY,
+            ONLINE_FOCUS_SEARCH,
+            ONLINE_FOCUS_SETTINGS,
+            "source:qq",
+            "source:kugou",
+            ONLINE_FOCUS_LIMIT_DEC,
+            ONLINE_FOCUS_LIMIT_INC,
+            ONLINE_FOCUS_FILTER,
+            ONLINE_FOCUS_FILTER_CLEAR,
+            ONLINE_FOCUS_SHOW_HIDDEN,
+            ONLINE_FOCUS_DOWNLOAD_SELECTED,
+            ONLINE_FOCUS_ERRORS_TOGGLE,
+            ONLINE_FOCUS_SELECT_ALL,
+            "row-check:a:1",
+            "row-play:a:1",
+            "row-download:a:1",
+            "row-check:b:2",
+            "row-play:b:2",
+        ];
+        assert_eq!(order, expected);
     }
 
     #[test]

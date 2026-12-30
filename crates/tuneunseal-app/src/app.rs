@@ -1,4 +1,4 @@
-//! GPUI root view and application controller for TuneUnseal.
+﻿//! GPUI root view and application controller for TuneUnseal.
 
 use crate::platform::{self, SystemAction, SystemIntegration};
 use crate::state::*;
@@ -8,7 +8,7 @@ use gpui::{
     div, prelude::*, px, size, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
     Pixels, Render, ScrollHandle, Size, Window,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -169,6 +169,9 @@ pub struct TuneUnsealApp {
     pub(crate) online_selected_tracks: BTreeSet<String>,
     pub(crate) online_download_states: BTreeMap<String, OnlineDownloadState>,
     pub(crate) online_download_in_flight: BTreeSet<String>,
+    pub(crate) online_settings_expanded: bool,
+    pub(crate) online_errors_expanded: Option<bool>,
+    pub(crate) online_focus_handles: RefCell<BTreeMap<String, FocusHandle>>,
     pub(crate) download_dir_picking: bool,
     pub(crate) playlist_name_input: Entity<TextInput>,
     pub(crate) update_url_input: Entity<TextInput>,
@@ -361,7 +364,7 @@ impl TuneUnsealApp {
         );
         let online_filter_input = make_input(
             cx,
-            "筛选：空格分隔多个关键词，支持 歌名: / 歌手: / 专辑:",
+            "筛选：空格分隔多词，支持 歌名: / 歌手: / 专辑:",
             "",
             &colors,
         );
@@ -465,6 +468,9 @@ impl TuneUnsealApp {
             online_selected_tracks: BTreeSet::new(),
             online_download_states: BTreeMap::new(),
             online_download_in_flight: BTreeSet::new(),
+            online_settings_expanded: false,
+            online_errors_expanded: None,
+            online_focus_handles: RefCell::new(BTreeMap::new()),
             download_dir_picking: false,
             playlist_name_input,
             update_url_input,
@@ -655,6 +661,7 @@ impl TuneUnsealApp {
         if let Some(return_state) = change.restore_view {
             self.view = return_state.view;
             self.drawer = return_state.drawer;
+            self.sync_online_page_runtime();
         }
         match change.mode {
             UiMode::ImmersiveLyrics => {
@@ -717,12 +724,22 @@ impl TuneUnsealApp {
         self.nav_history.push(view.clone());
         self.nav_pos = self.nav_history.len() - 1;
         self.view = view;
+        self.sync_online_page_runtime();
+    }
+
+    /// Expanding the online-search settings panel is runtime-only and resets
+    /// whenever the user leaves the online search page.
+    fn sync_online_page_runtime(&mut self) {
+        if self.view != View::OnlineSearch {
+            self.online_settings_expanded = false;
+        }
     }
 
     pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.nav_pos > 0 {
             self.nav_pos -= 1;
             self.view = self.nav_history[self.nav_pos].clone();
+            self.sync_online_page_runtime();
             let _ = window.focus(&self.root_focus, cx);
             cx.notify();
         }
@@ -732,6 +749,7 @@ impl TuneUnsealApp {
         if self.nav_pos + 1 < self.nav_history.len() {
             self.nav_pos += 1;
             self.view = self.nav_history[self.nav_pos].clone();
+            self.sync_online_page_runtime();
             let _ = window.focus(&self.root_focus, cx);
             cx.notify();
         }
@@ -829,6 +847,184 @@ impl TuneUnsealApp {
 
     // ------------------------------------------------------------------ keyboard
 
+    /// Look up or create the cached focus handle for an online-search control.
+    /// Text inputs own their focus handles inside `TextInput`.
+    pub(crate) fn online_focus_handle(
+        &self,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        match key {
+            ONLINE_FOCUS_QUERY => {
+                return self.online_query_input.read(cx).focus_handle(cx);
+            }
+            ONLINE_FOCUS_FILTER => {
+                return self.online_filter_input.read(cx).focus_handle(cx);
+            }
+            _ => {}
+        }
+        if let Some(handle) = self.online_focus_handles.borrow().get(key).cloned() {
+            return handle;
+        }
+        let handle = cx.focus_handle();
+        self.online_focus_handles
+            .borrow_mut()
+            .insert(key.to_string(), handle.clone());
+        handle
+    }
+
+    fn online_focus_order_input(&self) -> OnlineFocusOrderInput {
+        let plugin_ready = self.online_plugin_availability_state()
+            == OnlinePluginAvailability::Ready;
+        let filter = self.online_filter_text.trim().to_string();
+        let visible_rows = self.online_visible_tracks(&filter);
+        let current_playable_keys: Vec<String> = self
+            .current_online_tracks()
+            .iter()
+            .filter(|track| track.playable)
+            .map(OnlineTrack::key)
+            .collect();
+        let selected_count =
+            online_selected_count(&self.online_selected_tracks, &current_playable_keys);
+        let has_toolbar = online_has_searched(
+            &self.online_search_query,
+            self.online_results.len() + self.online_preview.len(),
+            self.online_errors.len(),
+            self.online_searching,
+        );
+        let (no_link, trial) = online::online_hidden_counts(&self.online_results);
+        let hidden_total = no_link + trial;
+        let playable_total = self
+            .online_results
+            .iter()
+            .filter(|track| track.playable)
+            .count();
+        let all_failed = online_all_sources_failed(
+            playable_total,
+            self.online_errors.len(),
+            self.online_search_sources.len(),
+        );
+        let summary_visible = online_summary_visible(
+            self.online_searching,
+            all_failed,
+            playable_total,
+            hidden_total,
+            self.online_show_hidden,
+            self.online_errors.len(),
+        );
+        let table_visible = !visible_rows.is_empty();
+        let result_state = online_result_state(
+            self.online_searching,
+            all_failed,
+            !filter.is_empty(),
+            visible_rows.len(),
+            playable_total,
+            hidden_total,
+            self.online_show_hidden,
+        );
+        let state_action = if !table_visible && has_toolbar {
+            match result_state {
+                OnlineResultState::FilterNoHit => {
+                    Some(ONLINE_FOCUS_STATE_CLEAR_FILTER.to_string())
+                }
+                OnlineResultState::AllHidden => {
+                    Some(ONLINE_FOCUS_STATE_SHOW_HIDDEN.to_string())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let source_ids = if plugin_ready {
+            self.online_plugin_sources()
+                .into_iter()
+                .map(|source| source.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let rows = visible_rows
+            .iter()
+            .map(|track| OnlineFocusRow {
+                track_key: track.key(),
+                has_download: track.playable,
+            })
+            .collect();
+        OnlineFocusOrderInput {
+            plugin_ready,
+            has_toolbar,
+            settings_expanded: self.online_settings_expanded,
+            source_ids,
+            has_selection_row: has_toolbar && (table_visible || selected_count > 0),
+            show_error_toggle: summary_visible
+                && !self.online_searching
+                && !all_failed
+                && !self.online_errors.is_empty(),
+            table_visible,
+            rows,
+            state_action,
+        }
+    }
+
+    fn online_focus_order_keys(&self) -> Vec<String> {
+        online_focus_order(&self.online_focus_order_input())
+    }
+
+    fn online_focus_next(
+        &mut self,
+        backwards: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keys = self.online_focus_order_keys();
+        if keys.is_empty() {
+            return;
+        }
+        let handles: Vec<FocusHandle> = keys
+            .iter()
+            .map(|key| self.online_focus_handle(key, cx))
+            .collect();
+        let current = window.focused(cx);
+        let index = current
+            .as_ref()
+            .and_then(|focused| handles.iter().position(|handle| handle == focused));
+        let next = match index {
+            Some(index) if backwards => (index + handles.len() - 1) % handles.len(),
+            Some(index) => (index + 1) % handles.len(),
+            None if backwards => handles.len() - 1,
+            None => 0,
+        };
+        window.focus(&handles[next], cx);
+        cx.notify();
+    }
+
+    pub(crate) fn online_selected_count(&self) -> usize {
+        let playable_keys: Vec<String> = self
+            .current_online_tracks()
+            .iter()
+            .filter(|track| track.playable)
+            .map(OnlineTrack::key)
+            .collect();
+        online_selected_count(&self.online_selected_tracks, &playable_keys)
+    }
+
+    /// Whether focus currently sits on an online-search control in the active
+    /// Tab order. Enter/Space on such a control is handled by GPUI's synthesized
+    /// click; returning true here only blocks global Space/Enter shortcuts.
+    fn online_control_focus_claim(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.view != View::OnlineSearch {
+            return false;
+        }
+        let Some(focused) = window.focused(cx) else {
+            return false;
+        };
+        let order = self.online_focus_order_keys();
+        order.iter().any(|key| {
+            let handle = self.online_focus_handle(key, cx);
+            handle == focused
+        })
+    }
+
     pub fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -837,25 +1033,50 @@ impl TuneUnsealApp {
     ) {
         let modifiers = &event.keystroke.modifiers;
         let ctrl = modifiers.control || modifiers.platform;
+        let alt = modifiers.alt;
+        let shift = modifiers.shift;
+        let key = event.keystroke.key.to_ascii_lowercase();
         let text_focused = self.text_input_focused(window, cx);
-        if self.view == View::OnlineSearch
-            && !ctrl
-            && !modifiers.alt
-            && event.keystroke.key.eq_ignore_ascii_case("enter")
-            && self
-                .online_query_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-        {
-            self.start_online_search(cx);
-            return;
+        if self.view == View::OnlineSearch && self.modal.is_none() {
+            if key == "tab" && !ctrl && !alt {
+                self.online_focus_next(shift, window, cx);
+                return;
+            }
+            if text_focused {
+                if key == "enter" && !ctrl && !alt {
+                    let query_focused = self
+                        .online_query_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
+                    let filter_focused = self
+                        .online_filter_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
+                    if query_focused {
+                        // Enter during IME composition confirms the candidate only.
+                        if !self.online_query_input.read(cx).is_composing() {
+                            self.start_online_search(window, cx);
+                        }
+                        return;
+                    }
+                    if filter_focused {
+                        // Filtering is live; Enter never searches or moves focus.
+                        return;
+                    }
+                }
+            } else if is_activation_key(&key) && !ctrl && !alt && !shift {
+                if self.online_control_focus_claim(window, cx) {
+                    return;
+                }
+            }
         }
         let Some(shortcut) = resolve_shortcut(
             &event.keystroke.key,
             ctrl,
-            modifiers.shift,
-            modifiers.alt,
+            shift,
+            alt,
             text_focused,
         ) else {
             return;
@@ -896,7 +1117,11 @@ impl TuneUnsealApp {
             }
             Shortcut::FocusSearch => {
                 if self.ui_mode.mode() == UiMode::Normal {
-                    let handle = self.search_input.read(cx).focus_handle(cx);
+                    let handle = if self.view == View::OnlineSearch {
+                        self.online_query_input.read(cx).focus_handle(cx)
+                    } else {
+                        self.search_input.read(cx).focus_handle(cx)
+                    };
                     window.focus(&handle, cx);
                 }
             }
@@ -1734,6 +1959,25 @@ impl TuneUnsealApp {
         sources
     }
 
+    /// Distinguish "no online-search plugin installed anywhere" from
+    /// "installed but disabled or invalid" for the unified state panel.
+    pub(crate) fn online_plugin_availability_state(&self) -> OnlinePluginAvailability {
+        let valid_enabled = self.online_plugin_sources().len();
+        let installed_online = self
+            .plugins
+            .iter()
+            .filter(|plugin| plugin.is_valid())
+            .filter_map(|plugin| plugin.manifest.as_ref())
+            .filter(|manifest| manifest.has_capability(CAPABILITY_ONLINE_SEARCH))
+            .count();
+        let invalid_online = self
+            .plugins
+            .iter()
+            .filter(|plugin| !plugin.is_valid())
+            .count();
+        online_plugin_availability(valid_enabled, installed_online, invalid_online)
+    }
+
     pub(crate) fn online_plugin_ids(&self) -> Vec<String> {
         self.online_plugin_sources()
             .into_iter()
@@ -1768,6 +2012,7 @@ impl TuneUnsealApp {
         self.online_audio_downloading = None;
         self.online_selected_tracks.clear();
         self.online_download_states.clear();
+        self.online_errors_expanded = None;
     }
 
     fn refresh_plugins(&mut self, cx: &mut Context<Self>) {
@@ -2747,27 +2992,39 @@ impl TuneUnsealApp {
 
     // ------------------------------------------------------------------ built-in online search
 
-    pub fn start_online_search(&mut self, cx: &mut Context<Self>) {
+    pub fn start_online_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.online_searching {
             return;
         }
         let query = self.online_query_input.read(cx).text().trim().to_string();
         if query.is_empty() {
             self.set_status(StatusMessage::error("请输入关键词"));
+            let query_handle = self.online_query_input.read(cx).focus_handle(cx);
+            if !query_handle.is_focused(window) {
+                window.focus(&query_handle, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let availability = self.online_plugin_availability_state();
+        if availability != OnlinePluginAvailability::Ready {
+            let message = match availability {
+                OnlinePluginAvailability::NotInstalled => {
+                    "尚未安装在线搜索插件，请前往「插件管理」安装并启用插件"
+                }
+                OnlinePluginAvailability::DisabledOrInvalid | OnlinePluginAvailability::Ready => {
+                    "在线搜索插件未启用，请前往「插件管理」启用插件后重试"
+                }
+            };
+            self.set_status(StatusMessage::error(message));
             cx.notify();
             return;
         }
         let available = self.online_plugin_ids();
-        if available.is_empty() {
-            self.set_status(StatusMessage::error(
-                "未安装可用的在线搜索插件，请前往「插件管理」安装并启用插件",
-            ));
-            cx.notify();
-            return;
-        }
         let sources = self.settings.online_selected_sources_for(&available);
         if sources.is_empty() {
             self.set_status(StatusMessage::error("至少勾选一个音源"));
+            self.online_settings_expanded = true;
             cx.notify();
             return;
         }
@@ -2785,6 +3042,7 @@ impl TuneUnsealApp {
         // while already running download tasks keep writing in the background.
         self.online_selected_tracks.clear();
         self.online_download_states.clear();
+        self.online_errors_expanded = None;
         let options = OnlineSearchOptions {
             sources,
             query: query.clone(),
@@ -2810,7 +3068,6 @@ impl TuneUnsealApp {
                 let _ = tx.send(app_event);
             });
         });
-        self.set_status(StatusMessage::info(format!("正在搜索「{query}」…")));
         cx.notify();
     }
 
@@ -2880,6 +3137,18 @@ impl TuneUnsealApp {
         } else {
             &self.online_results
         }
+    }
+
+    /// Currently visible result rows for the live filter and hidden toggle.
+    pub(crate) fn online_visible_tracks(&self, filter: &str) -> Vec<OnlineTrack> {
+        self.current_online_tracks()
+            .iter()
+            .filter(|track| {
+                (track.playable || self.online_show_hidden)
+                    && online::online_filter_matches(track, filter)
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn toggle_online_track_selected(&mut self, track_key: String, cx: &mut Context<Self>) {
@@ -3880,47 +4149,6 @@ impl TuneUnsealApp {
                 self.online_preview.clear();
                 self.online_results = result.tracks;
                 self.online_errors = result.errors;
-                let (no_link, trial) = online::online_hidden_counts(&self.online_results);
-                let hidden = no_link + trial;
-                let playable = self
-                    .online_results
-                    .iter()
-                    .filter(|track| track.playable)
-                    .count();
-                let selected_total = self.online_search_sources.len().max(1);
-                if playable == 0 && self.online_errors.len() >= selected_total {
-                    let detail = self
-                        .online_errors
-                        .first()
-                        .map(|error| {
-                            format!(
-                                "{}：{}",
-                                self.online_source_display_name(&error.source_id),
-                                error.message
-                            )
-                        })
-                        .unwrap_or_default();
-                    self.set_status(StatusMessage::error(format!(
-                        "全部音源搜索失败：{detail}"
-                    )));
-                } else if playable == 0 && hidden > 0 {
-                    self.set_status(StatusMessage::info(format!(
-                        "搜到 {hidden} 首，但均未找到完整直链（已隐藏）"
-                    )));
-                } else if playable == 0 && self.online_errors.is_empty() {
-                    self.set_status(StatusMessage::info("没有找到相关歌曲"));
-                } else {
-                    let mut text = format!("在线搜索完成：{playable} 首可播放");
-                    if hidden > 0 {
-                        text.push_str(&format!(
-                            " · 已隐藏 {hidden} 首（未找到直链 {no_link} / 仅试听 {trial}）"
-                        ));
-                    }
-                    if !self.online_errors.is_empty() {
-                        text.push_str(&format!(" · {} 个音源失败", self.online_errors.len()));
-                    }
-                    self.set_status(StatusMessage::success(text));
-                }
             }
             AppEvent::OnlineAudioReady {
                 search_id,
@@ -4340,7 +4568,7 @@ impl Render for TuneUnsealApp {
                     .min_w(px(0.))
                     .overflow_hidden()
                     .child(self.render_ambient_backdrop(&colors))
-                    .child(self.render_main(cx));
+                    .child(self.render_main(window, cx));
                 if let Some(tab) = self.drawer {
                     content = content.child(self.render_drawer(tab, cx));
                 }

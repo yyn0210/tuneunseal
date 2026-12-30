@@ -18,6 +18,7 @@ const ICONS: &[(&str, &str)] = &[
     ("chevron-left", include_str!("../assets/icons/chevron-left.svg")),
     ("chevron-right", include_str!("../assets/icons/chevron-right.svg")),
     ("chevron-down", include_str!("../assets/icons/chevron-down.svg")),
+    ("chevron-up", include_str!("../assets/icons/chevron-up.svg")),
     ("play", include_str!("../assets/icons/play.svg")),
     ("pause", include_str!("../assets/icons/pause.svg")),
     ("prev", include_str!("../assets/icons/prev.svg")),

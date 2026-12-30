@@ -140,6 +140,11 @@ impl TextInput {
         self.set_text("", window, cx);
     }
 
+    /// Whether an IME composition is currently active (`marked_range` is set).
+    pub fn is_composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
     /// Update the text from a context without an active window (for example
     /// when a file picker result arrives as an application event).
     pub fn set_text_without_window(&mut self, text: &str, cx: &mut Context<Self>) {

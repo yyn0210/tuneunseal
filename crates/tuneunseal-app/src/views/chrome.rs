@@ -12,11 +12,15 @@ use gpui::{
     WindowControlArea,
 };
 
-/// Gradient placeholder cover with a music glyph.
-pub fn placeholder_cover(title: &str, size: f32, colors: &ThemeColors) -> Div {
+/// Gradient placeholder cover with a music glyph and an explicit corner radius.
+pub fn placeholder_cover_rounded(
+    title: &str,
+    size: f32,
+    radius: f32,
+    colors: &ThemeColors,
+) -> Div {
     let hash = title_hash(title);
     let angle = 112.0 + (hash % 5) as f32 * 16.0;
-    let radius = (size * 0.14).clamp(RADIUS_XS, RADIUS_LG);
     div()
         .flex()
         .flex_none()
@@ -33,6 +37,12 @@ pub fn placeholder_cover(title: &str, size: f32, colors: &ThemeColors) -> Div {
         .border_1()
         .border_color(colors.border_subtle)
         .child(icon("music", (size * 0.4).max(14.0), colors.accent))
+}
+
+/// Gradient placeholder cover with a music glyph.
+pub fn placeholder_cover(title: &str, size: f32, colors: &ThemeColors) -> Div {
+    let radius = (size * 0.14).clamp(RADIUS_XS, RADIUS_LG);
+    placeholder_cover_rounded(title, size, radius, colors)
 }
 
 pub fn small_label(text: impl Into<String>, color: Rgba) -> Div {
