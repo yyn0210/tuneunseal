@@ -96,6 +96,7 @@ Cargo workspace 三个 crate：
 - 数据目录：`settings.json`、`library.json`、`playlists.json`、`favorites.json`、`history.json`、`session.json`（上次播放队列、当前下标与进度）、`lyric_offsets.json`（按曲目 ID 的歌词时间偏移）、`plugins/<plugin_id>/`（已安装插件包，含规范化 `plugin.json` 与入口 WASM）、`plugin-config/<plugin_id>.json`（非 secret 配置）与 `plugin-config/<plugin_id>.secrets`（secret 加密密钥库，AES-256-GCM）、`plugin-permissions.json`（网络主机与目录授权）、`plugin-audit.log`（权限与调用审计，JSON Lines，按大小轮转）。所有 JSON 采用临时文件 + 重命名原子写入；读取失败或内容损坏时把原文件重命名为 `<name>.corrupt`（必要时追加序号）并回退默认值。`settings.json` 的 `disabled_plugins` 记录被停用的插件 ID（缺省为空数组，兼容旧配置）。
 - 缓存目录：`covers/`（本地曲库封面缓存）与 `updates/`（更新包与 `.part` 临时文件）；设置页“清空缓存”清理 `updates/`（以及旧版本遗留的 `decrypted/`、`remote/` 目录），保留封面与全部用户数据。公开应用不在线播放整曲、不下载整曲，也不向磁盘写入任何在线媒体缓存。
 - 设置页“本地数据”区域显示实际数据目录与缓存目录，并提供“打开数据目录”与“清空本地数据并重置”（二次确认后清除设置、曲库索引、歌单、收藏、历史、会话、插件配置/授权、缓存等全部应用数据并回到首次启动状态；不会删除磁盘上的音乐文件）。详见 [`PRIVACY.md`](PRIVACY.md)。
+- 环境变量 `TUNEUNSEAL_DATA_DIR`（非空）可覆盖数据目录，缓存目录随之改为 `<TUNEUNSEAL_DATA_DIR>/cache`；便于测试隔离或便携使用，设置页显示实际使用的路径。
 
 ## 构建与运行
 

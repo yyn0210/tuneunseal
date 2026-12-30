@@ -16,7 +16,7 @@ use crate::model::{
     is_valid_https_url, UpdateManifest, APP_VERSION, APP_USER_AGENT, DEFAULT_UPDATE_URL,
     UPDATE_SCHEMA,
 };
-use crate::{http_client, read_limited, CoreError};
+use crate::{read_limited, CoreError};
 use ring::signature::{UnparsedPublicKey, ED25519};
 use sha2::{Digest, Sha256};
 use std::fs;

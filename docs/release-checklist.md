@@ -55,3 +55,17 @@
 
 - [ ] 记录发布 tag、工作流运行链接、Release 链接、签名状态、SBOM 校验结果与已知遗留项（例如未配置的签名凭证、更新签名私钥托管核验、历史镜像缓存清理与第三方凭据轮换状态）。
 - [ ] 若需要撤回发布，不直接删除 Release 资产；按内部发布管理流程处理并通知用户。
+
+## 8. 发布记录：v0.6.0（2026-12-30）
+
+| 项目 | 记录 |
+| --- | --- |
+| 版本 / Tag | `0.6.0` / `v0.6.0`（annotated tag 对象 `69f549c0a0919e42c3d5137ee4057b3518b7a340`） |
+| 公开快照 commit | `c1a13743243f8fd0df6c2a8ebdfc8fccdf84f34d`（`origin/master` 与 tag 指向同一提交） |
+| 工作流 | `Package` 运行 `52586760386`（`workflow_dispatch` on `v0.6.0`，`macos_mode=universal`，`publish=true`，`release` environment 人工审批；全部 job 成功）：`https://github.com/yyn0210/tuneunseal/actions/runs/52586760386` |
+| Lint | `52586751687`（tag）与 `52586741693`（master）均 `completed/success`（`cargo-deny`、notices、SBOM、`actionlint`/`shellcheck`、发布脚本回归 188 项） |
+| Release | `https://github.com/yyn0210/tuneunseal/releases/tag/v0.6.0`（非 draft、非 prerelease） |
+| 发布资产（16） | `TuneUnseal-0.6.0-Setup.exe`、`TuneUnseal-0.6.0-linux-x86_64.deb`、`TuneUnseal-0.6.0-linux-x86_64.tar.gz`、`TuneUnseal-0.6.0-macos-universal.dmg`、`tuneunseal-sbom-0.6.0.cdx.json`、`SHA256SUMS.txt`、`LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md`、`PRIVACY.md`、`TERMS.md`、`COPYRIGHT.md`、`TAKEDOWN.md`、`SECURITY.md`、`SIGNING_STATUS-windows.txt`、`SIGNING_STATUS-macos.txt`；`SHA256SUMS.txt` 覆盖其余 15 个资产且摘要与 GitHub digest 全部一致，合规文件 UTF-8 LF 与仓库一致 |
+| 签名状态 | `SIGNING_STATUS: blocked`（Windows 未 Authenticode 签名；macOS 仅 ad-hoc、未 Developer ID 签名/公证）；`AUTO_INSTALL_ENABLED = false`；Release 正文与 README 已如实披露；未部署在线更新清单 |
+| SBOM | `tuneunseal-sbom-0.6.0.cdx.json`（CycloneDX，784 组件，确定性校验通过，337,634 bytes） |
+| 已知遗留项 | 未署名/未公证（所有者接受）；私有 Gitea 历史重写、第三方上游凭据轮换、Gitea 令牌/传输切换未执行；更新签名私钥托管核验未完成；GitHub 旧对象在平台 GC 前可能仍可按 SHA 访问；Linux/macOS 仅在 GitHub Actions 构建验证，未做交互式启动/原生 arm64 运行；商业化/上架/规模化分发前需律师复核跨境与国内资质 |

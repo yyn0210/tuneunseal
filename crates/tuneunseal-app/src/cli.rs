@@ -20,6 +20,7 @@ pub const HELP_TEXT: &str = "TuneUnseal 0.6.0 — 跨平台桌面音乐播放器
   0  成功；2  参数错误
 
 环境变量:
+  TUNEUNSEAL_DATA_DIR                     覆盖数据目录（缓存位于其下 cache/）
   TUNEUNSEAL_UPDATE_URL                   覆盖自动更新清单地址
 ";
 

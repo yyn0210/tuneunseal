@@ -27,6 +27,13 @@ impl Store {
     }
 
     pub fn app_defaults() -> Result<Self, CoreError> {
+        if let Some(dir) = std::env::var_os("TUNEUNSEAL_DATA_DIR") {
+            if !dir.is_empty() {
+                let data_dir = PathBuf::from(dir);
+                let cache_dir = data_dir.join("cache");
+                return Ok(Self::new(data_dir, cache_dir));
+            }
+        }
         let dirs = directories::ProjectDirs::from("com", "TuneUnseal", "TuneUnseal")
             .ok_or_else(|| CoreError::Other("无法确定应用数据目录".into()))?;
         Ok(Self::new(
