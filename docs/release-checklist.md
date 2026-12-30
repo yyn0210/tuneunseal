@@ -23,7 +23,7 @@
 - [ ] `python tools/check_compliance_artifacts.py --repo-only` 通过。
 - [ ] `python tools/generate_sbom.py --version <version> --output dist/tuneunseal-sbom-<version>.cdx.json` 生成成功，且 `--check` 检查同一路径通过；SBOM 中无已移除依赖。
 - [ ] `cargo test --workspace` 与 `cargo build -p tuneunseal-app` 通过。
-- [ ] `bash -n packaging/*.sh`、PowerShell 语法解析、`actionlint`、`shellcheck -S warning packaging/*.sh`、`bash packaging/test-release-scripts.sh`（当前 187 项断言）通过。
+- [ ] `bash -n packaging/*.sh`、PowerShell 语法解析、`actionlint`、`shellcheck -S warning packaging/*.sh`、`bash packaging/test-release-scripts.sh`（当前 188 项断言）通过。
 - [ ] `cargo deny check licenses bans sources` 通过（CI `license-policy` job；本地未安装时以 CI 结果为准并记录）。
 
 ## 4. 签名、公证与过渡策略
@@ -69,3 +69,21 @@
 | 签名状态 | `SIGNING_STATUS: blocked`（Windows 未 Authenticode 签名；macOS 仅 ad-hoc、未 Developer ID 签名/公证）；`AUTO_INSTALL_ENABLED = false`；Release 正文与 README 已如实披露；未部署在线更新清单 |
 | SBOM | `tuneunseal-sbom-0.6.0.cdx.json`（CycloneDX，784 组件，确定性校验通过，337,634 bytes） |
 | 已知遗留项 | 未署名/未公证（所有者接受）；私有 Gitea 历史重写、第三方上游凭据轮换、Gitea 令牌/传输切换未执行；更新签名私钥托管核验未完成；GitHub 旧对象在平台 GC 前可能仍可按 SHA 访问；Linux/macOS 仅在 GitHub Actions 构建验证，未做交互式启动/原生 arm64 运行；商业化/上架/规模化分发前需律师复核跨境与国内资质 |
+
+## 9. 发布记录：v0.6.1（2026-12-30）
+
+| 项目 | 记录 |
+| --- | --- |
+| 版本 / Tag | `0.6.1` / `v0.6.1`（annotated tag 对象 `170c88dc301a326c6c6871f1108a8a56101a16a9`） |
+| 变更内容 | 合并 PRODUCT-115（恢复插件驱动在线搜索/播放/下载，`6c5b395`）、PRODUCT-116（文档对齐，`9459e86`）、PRODUCT-117（错误前缀、下载回退与 URL `net_guard` 加固，`ed8532b`），版本升级与扫描规则/文档对齐提交 `eeaf306`；`docs/design/ui-design.md` 两处冲突按 PRODUCT-116 文案解决（“播放 28px”与空表头“播放”列）；`docs/plugin-spec.md` 自动合并 |
+| 公开快照 commit | `c615a2d8b7b0ea99c45356955fd0940248977341`（`origin/master` 与 tag 指向同一提交；完整仓库 `private/master` 为 `eeaf306` 加本次发布记录提交） |
+| 工作流 | `Package` 运行 `52684975120`（`workflow_dispatch` on `v0.6.1`，`macos_mode=universal`，`publish=true`，`release` environment 人工审批；全部 7 个 job 成功）：`https://github.com/yyn0210/tuneunseal/actions/runs/52684975120`；tag push 触发的 `Package` 运行 `52683379600` 仅构建校验、不发布，已取消 |
+| Lint | `52682718255`（master）与 `52683379689`（tag）均 `completed/success`（`cargo-deny`、notices、SBOM、合规检查、敏感扫描、`actionlint`/`shellcheck`、发布脚本回归测试） |
+| 本地验证 | 最终 `master` `eeaf306` 上 `cargo test --workspace --no-fail-fast` 通过（252 passed / 0 failed / 2 ignored，ignored 为 `real_device`）；`packaging/check-version.sh --root .` 输出 `0.6.1`；`generate_third_party_notices.py --check`、`check_compliance_artifacts.py --repo-only`、SBOM 生成（784 组件、版本 `0.6.1`）、`bash -n packaging/*.sh`、`bash packaging/test-release-scripts.sh`（188 项，0 失败）、`node tools/scan-sensitive.mjs source`（227 文件，0 禁止项）通过 |
+| Release | `https://github.com/yyn0210/tuneunseal/releases/tag/v0.6.1`（非 draft、非 prerelease，public 页面 HTTP 200 可访问） |
+| 发布资产（16） | `TuneUnseal-0.6.1-Setup.exe`（12,249,718 bytes）、`TuneUnseal-0.6.1-linux-x86_64.deb`（17,812,260）、`TuneUnseal-0.6.1-linux-x86_64.tar.gz`（24,140,927）、`TuneUnseal-0.6.1-macos-universal.dmg`（34,285,214）、`tuneunseal-sbom-0.6.1.cdx.json`（337,634）、`SHA256SUMS.txt`（1,303）、`LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md`、`PRIVACY.md`、`TERMS.md`、`COPYRIGHT.md`、`TAKEDOWN.md`、`SECURITY.md`、`SIGNING_STATUS-windows.txt`、`SIGNING_STATUS-macos.txt`；`SHA256SUMS.txt` 覆盖其余 15 个资产，15 条摘要与 GitHub API 资产 digest 全部一致（0 不一致），`SHA256SUMS.txt` 自身 SHA-256 与 GitHub digest 一致；合规文件与 SBOM 实际下载内容校验为有效 UTF-8 LF、与 tag `c615a2d` 仓库内容一致且无“待核实” |
+| 发布说明 | Release 正文已更新并在顶部突出「**修复在线搜索插件安装后无法在线播放/下载**」、共享 `net_guard` 安全加固（私网/回环/链路本地/CGNAT 拦截、DNS 重绑定固定、逐跳重定向复检）与合规边界不变；保留安装表、合规文件/SBOM 清单、校验方法、签名/公证披露与 `tuneunseal.update.v2` 说明，无“待核实” |
+| 签名状态 | `SIGNING_STATUS: blocked`（Windows 未 Authenticode 签名；macOS 仅 ad-hoc、未 Developer ID 签名/公证）；`AUTO_INSTALL_ENABLED = false`；Release 正文与 `SECURITY.md` 已如实披露；未部署在线更新清单 |
+| SBOM | `tuneunseal-sbom-0.6.1.cdx.json`（CycloneDX 1.5，784 组件，组件版本 `0.6.1`，确定性校验通过，337,634 bytes） |
+| `v0.6.0` 处置 | 保留 `v0.6.0` Release 及其全部已发布资产与 tag，不删除、不覆盖、不移动 tag |
+| 已知遗留项 | 未签名/未公证（所有者接受）；私有 Gitea 历史重写、第三方上游凭据轮换、Gitea 令牌/传输切换未执行；更新签名私钥托管核验未完成；GitHub 旧对象在平台 GC 前可能仍可按 SHA 访问；Linux/macOS 仅在 GitHub Actions 构建验证，未做交互式启动/原生 arm64 运行；商业化/上架/规模化分发前需律师复核跨境与国内资质；本次恢复通用插件驱动在线播放/下载不改变其余合规边界 |
