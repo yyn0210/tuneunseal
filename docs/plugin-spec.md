@@ -2,7 +2,7 @@
 
 本文档定义 TuneUnseal 插件包（`.tupkg`）的格式与限制、`plugin.json` v2 清单、WASM 宿主 ABI v2、宿主函数契约、配置与密钥存储、权限模型（网络主机、文件读写范围）、声明式界面槽位、插件 CLI、审计日志以及 `online-search` v1 JSON 契约。实现位于 `crates/tuneunseal-core/src/plugins/`，界面入口为“设置 → 插件管理”。
 
-> 插件不预置。宿主只负责沙箱执行、权限判定、文件/网络/密钥桥接与宿主渲染的界面；插件不能提供 HTML、JavaScript 或 WebView。在线搜索页面完全由已安装且启用的 `online-search` 插件驱动，在线搜索只返回元数据与直链解析结果，不在宿主侧落盘缓存。
+> 插件不预置。宿主只负责沙箱执行、权限判定、文件/网络/密钥桥接与宿主渲染的界面；插件不能提供 HTML、JavaScript 或 WebView。在线搜索页面完全由已安装且启用的 `online-search` 插件驱动：宿主通过 `search` 聚合元数据并按需调用 `resolve` 补全直链/格式/大小；用户在线播放时宿主将校验后的音频缓存到 `<cache>/remote/<source_id>/<hash>.<ext>` 后交给播放引擎，下载时写入用户配置/默认下载目录（详见 §6.3）。
 
 ## 1. 插件包 `.tupkg`
 
@@ -115,7 +115,7 @@
 | `name` | string | 去除首尾空白后 1–100 个字符 |
 | `version` | string | semver（如 `1.0.0`、`1.2.3-beta.1+build`），1–64 个字符，不允许前导零 |
 | `api_version` | integer | 必须为 `2`；其他值安装/扫描时拒绝 |
-| `min_app_version` | string | semver，且必须 ≤ 当前应用版本（当前为 `0.6.0`） |
+| `min_app_version` | string | semver，且必须 ≤ 当前应用版本（当前为 `0.6.1`） |
 | `description` | string | 可选，默认 `""`，≤ 2000 个字符 |
 | `author` | string | 可选，默认 `""`，≤ 200 个字符 |
 | `homepage` | string | 可选，仅允许 `http://` / `https://`，≤ 500 个字符 |
@@ -544,7 +544,7 @@ Track 字段与宿主校验：
 ### 6.3 宿主接入（在线搜索）
 
 - 音源列表 = `<data_dir>/plugins/` 中清单有效、未被 `settings.json` 的 `disabled_plugins` 停用且声明 `capabilities: ["online-search"]` 的插件；显示名为清单 `name`，`source_id` 为清单 `id`；按 `id`/`name` 确定性排序。
-- 在线搜索是**仅元数据**能力：宿主通过 `search` 聚合结果并可按需调用 `resolve` 补全直链/格式/大小，供用户查看、跳转或复制链接；公开应用不在线播放整曲，也不下载整曲、封面或缓存音频到磁盘。所有在线操作不向磁盘写入媒体缓存。
+- 在线搜索是插件驱动能力：宿主通过 `search` 聚合结果并可按需调用 `resolve` 补全直链/格式/大小；用户点击播放时宿主校验直链并缓存到 `<cache>/remote/<source_id>/<hash>.<ext>`（单曲上限 100 MiB、过短音频拒绝并清理临时文件）后交给播放引擎，下载时写入用户配置/默认下载目录（`.part` 临时文件校验完整后原子发布，不覆盖已有文件，并尽力嵌入封面，失败仅提示）。
 - 搜索阶段对每个选中插件调用 `search`（`build_search_params` 构造参数、`parse_search_response` 校验），返回曲目转换为宿主 `OnlineTrack`；`plugin_data` 原样保留。插件明确返回 `playable=false` 或 `hidden_reason` 的行保持隐藏且不再探测；缺少格式/大小/直链的行由宿主并行调用 `resolve`（`build_resolve_params` / `parse_resolve_response`）补全，受共享总时间预算（默认配置见 `OnlineTimeouts`）约束。
 - 插件调用每次独立实例，单插件失败、超时或返回非法数据只影响该音源并显示可读中文错误；停用或卸载插件后该音源从在线搜索页与设置中失效。
 - 未安装任何可用 `online-search` 插件时，在线搜索页显示空状态并引导前往“插件管理”，不发起任何请求。

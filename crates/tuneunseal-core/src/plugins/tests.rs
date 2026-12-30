@@ -1272,6 +1272,68 @@ fn online_search_track_urls_and_count_validation() {
 }
 
 #[test]
+fn online_search_urls_reject_private_and_loopback_hosts() {
+    let blocked = [
+        "http://127.0.0.1:8080/a.mp3",
+        "http://localhost/a.mp3",
+        "http://sub.localhost/a.mp3",
+        "http://[::1]:8080/a.mp3",
+        "http://10.0.0.1/a.mp3",
+        "http://192.168.1.10/a.mp3",
+        "http://169.254.169.254/latest/meta-data",
+        "http://0.0.0.0/a.mp3",
+        "http://100.64.0.1/a.mp3",
+        "http://[fe80::1]/a.mp3",
+        "http://[fd00::1]/a.mp3",
+    ];
+    for url in blocked {
+        for field in ["stream_url", "cover_url"] {
+            let search = json!({"tracks": [{
+                "id": "t1",
+                "title": "x",
+                "format": "mp3",
+                field: url
+            }]});
+            let err = parse_search_response(&search, "alpha", 20)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(field) && err.contains("禁止访问"),
+                "{field} {url}: {err}"
+            );
+            let resolve = json!({ field: url });
+            let err = parse_resolve_response(&resolve)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(field) && err.contains("禁止访问"),
+                "{field} {url}: {err}"
+            );
+        }
+        assert!(super::online_search::validate_url("stream_url", url).is_err());
+    }
+    // Public hosts still pass parse-time validation (DNS is checked before connect).
+    assert!(super::online_search::validate_url(
+        "stream_url",
+        "https://cdn.example.com/a.mp3"
+    )
+    .is_ok());
+    let ok = parse_search_response(
+        &json!({"tracks": [{
+            "id": "t1",
+            "title": "x",
+            "format": "mp3",
+            "stream_url": "https://cdn.example.com/a.mp3",
+            "cover_url": "https://img.example.com/a.jpg"
+        }]}),
+        "alpha",
+        20,
+    )
+    .unwrap();
+    assert_eq!(ok.len(), 1);
+}
+
+#[test]
 fn hello_example_manifest_is_valid_and_harmless() {
     let json = include_str!("../../../../docs/examples/plugins/hello-plugin/plugin.json");
     let manifest = validate_manifest(parse_manifest(json).unwrap()).unwrap();

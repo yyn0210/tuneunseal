@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "TuneUnseal";
-pub const APP_VERSION: &str = "0.6.0";
-pub const APP_USER_AGENT: &str = "TuneUnseal/0.6.0";
+pub const APP_VERSION: &str = "0.6.1";
+pub const APP_USER_AGENT: &str = "TuneUnseal/0.6.1";
 /// No built-in update endpoint is shipped. Users must explicitly configure an
 /// HTTPS update manifest URL (and enable checks), so the app never contacts a
 /// hard-coded update host by default.
@@ -267,6 +267,11 @@ pub struct Settings {
     pub online_sources_set: bool,
     #[serde(default = "default_online_limit")]
     pub online_limit: u32,
+    /// Custom online-track download directory. Empty selects the default
+    /// `<system downloads>/TuneUnseal` (or `<data_dir>/downloads` fallback).
+    /// Must be an absolute path when non-empty.
+    #[serde(default)]
+    pub download_dir: String,
     /// IDs of installed plugins that the user has disabled. Missing from
     /// older settings files, so it defaults to an empty list (all enabled).
     #[serde(default)]
@@ -304,6 +309,7 @@ impl Default for Settings {
             online_sources: Vec::new(),
             online_sources_set: false,
             online_limit: crate::online::ONLINE_LIMIT_DEFAULT,
+            download_dir: String::new(),
             disabled_plugins: Vec::new(),
             legal_notice_accepted: false,
         }
@@ -340,6 +346,13 @@ impl Settings {
             self.online_sources = crate::online::normalize_online_source_ids(&self.online_sources);
         } else {
             self.online_sources.clear();
+        }
+        self.download_dir = self.download_dir.trim().to_string();
+        if !self.download_dir.is_empty()
+            && !crate::download::is_absolute_download_dir(&self.download_dir)
+        {
+            // Illegal or relative paths fall back to the default download dir.
+            self.download_dir.clear();
         }
         self.disabled_plugins = crate::plugins::canonical_plugin_ids(&self.disabled_plugins);
     }

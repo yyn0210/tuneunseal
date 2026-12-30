@@ -144,6 +144,43 @@ impl TuneUnsealApp {
         button.child(label)
     }
 
+    fn checkbox(
+        &self,
+        id: impl Into<gpui::SharedString>,
+        checked: bool,
+        enabled: bool,
+        colors: &ThemeColors,
+    ) -> Stateful<Div> {
+        div()
+            .id(id.into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(16.))
+            .rounded(px(5.))
+            .bg(if checked {
+                colors.accent
+            } else if enabled {
+                colors.elevated
+            } else {
+                colors.surface
+            })
+            .border_1()
+            .border_color(if checked {
+                colors.accent
+            } else if enabled {
+                colors.border_strong
+            } else {
+                colors.border_subtle
+            })
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(move |s| s.border_color(colors.accent))
+            })
+            .when(checked, |el| el.child(icon("check", 11., colors.on_accent)))
+    }
+
     fn switch(
         &self,
         id: impl Into<gpui::ElementId>,
@@ -1198,7 +1235,7 @@ impl TuneUnsealApp {
         let filter = self.online_filter_text.trim().to_string();
 
         // Precompute visible rows and status values.
-        let display_rows: Vec<OnlineTrack> = if searching {
+        let display_rows: Vec<tuneunseal_core::online::OnlineTrack> = if searching {
             self.online_preview
                 .iter()
                 .filter(|track| {
@@ -1232,10 +1269,30 @@ impl TuneUnsealApp {
                 track.playable && online::online_filter_matches(track, &filter)
             })
             .count();
+        let current_playable_keys: Vec<String> = if searching {
+            self.online_preview
+                .iter()
+                .filter(|track| track.playable)
+                .map(OnlineTrack::key)
+                .collect()
+        } else {
+            self.online_results
+                .iter()
+                .filter(|track| track.playable)
+                .map(OnlineTrack::key)
+                .collect()
+        };
+        let visible_playable_keys: Vec<String> = display_rows
+            .iter()
+            .filter(|track| track.playable)
+            .map(OnlineTrack::key)
+            .collect();
+        let selected_count =
+            online_selected_count(&self.online_selected_tracks, &current_playable_keys);
 
         let mut page = self.page("page-online-search", &colors).child(self.page_header(
             "在线搜索",
-            "聚合已安装的在线搜索插件搜索歌曲；在线搜索仅展示元数据，不下载或缓存整曲",
+            "聚合已安装的在线搜索插件搜索歌曲，支持在线播放或下载到设置的下载目录",
             &colors,
         ));
 
@@ -1450,7 +1507,7 @@ impl TuneUnsealApp {
             } else {
                 (
                     Some(format!(
-                        "已收到 {} 条结果（{selected_total} 个音源已完成），正在补全曲目元数据…",
+                        "已收到 {} 条结果（{selected_total} 个音源已完成），正在逐首获取可用音频直链…",
                         self.online_preview.len()
                     )),
                     false,
@@ -1463,7 +1520,7 @@ impl TuneUnsealApp {
         } else if playable_total == 0 && hidden_total > 0 {
             (
                 Some(format!(
-                    "搜到 {hidden_total} 首，但均缺少完整元数据（已隐藏）"
+                    "搜到 {hidden_total} 首，但均未找到完整直链（已隐藏）"
                 )),
                 false,
             )
@@ -1473,7 +1530,7 @@ impl TuneUnsealApp {
                 false,
             )
         } else {
-            let mut text = format!("搜索完成：共 {playable_total} 首元数据可用");
+            let mut text = format!("搜索完成：共 {playable_total} 首可播放");
             if hidden_total > 0 {
                 text.push_str(&format!(
                     " · 已隐藏 {hidden_total} 首（未找到直链 {hidden_no_link} / 仅试听 {hidden_trial}）"
@@ -1522,6 +1579,52 @@ impl TuneUnsealApp {
             );
         }
 
+        // ---- selection toolbar (available while previewing or after search) ----
+        if (!query_empty && !current_playable_keys.is_empty()) || selected_count > 0 {
+            let download_dir =
+                tuneunseal_core::download::effective_download_dir(&self.settings, self.store.data_dir());
+            let download_selected = self.button_with_enabled(
+                "online-download-selected",
+                "下载勾选",
+                false,
+                selected_count > 0,
+                &colors,
+            );
+            let download_selected = if selected_count > 0 {
+                download_selected.on_click(cx.listener(|this, _, _window, cx| {
+                    this.download_selected_online_tracks(cx)
+                }))
+            } else {
+                download_selected
+            };
+            let toolbar = div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.5))
+                        .text_color(if selected_count > 0 {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        })
+                        .child(format!("已选 {selected_count} 首")),
+                )
+                .child(download_selected)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(colors.muted)
+                        .child(format!("下载目录：{}", download_dir.display())),
+                );
+            page = page.child(self.card(&colors).child(toolbar));
+        }
+
         // ---- results table / empty states ----
         if display_rows.is_empty() {
             let empty = if searching {
@@ -1535,7 +1638,7 @@ impl TuneUnsealApp {
                         "online-search",
                         "正在搜索…",
                         &format!(
-                            "已收到 {} 条结果，其中 {} 条暂不可用已默认隐藏；打开「显示不可播放」可查看",
+                            "已收到 {} 条结果，其中 {} 条暂不可播放已默认隐藏；打开「显示不可播放」可查看",
                             self.online_preview.len(),
                             hidden_preview
                         ),
@@ -1553,7 +1656,7 @@ impl TuneUnsealApp {
                 empty_state(
                     "online-search",
                     "输入关键词开始在线搜索",
-                    "聚合已安装的在线搜索插件；在线搜索仅展示元数据，不下载或缓存整曲，可在「插件管理」安装或启用插件",
+                    "聚合已安装的在线搜索插件；双击结果或点击播放按钮获取音频后播放，可在「插件管理」安装或启用插件",
                     &colors,
                 )
             } else if !self.online_results.is_empty() && !filter.is_empty() {
@@ -1567,7 +1670,7 @@ impl TuneUnsealApp {
                 return page
                     .child(empty_state(
                         "music",
-                        &format!("已隐藏 {hidden_total} 首不可用曲目"),
+                        &format!("已隐藏 {hidden_total} 首不可播放曲目"),
                         "未找到完整直链或仅有试听片段；打开「显示不可播放」可查看条目与原因",
                         &colors,
                     ))
@@ -1590,6 +1693,31 @@ impl TuneUnsealApp {
             return page.child(empty).into_any_element();
         }
 
+        let all_visible_selected = !visible_playable_keys.is_empty()
+            && visible_playable_keys
+                .iter()
+                .all(|key| self.online_selected_tracks.contains(key));
+        let mut select_all_checkbox = self
+            .checkbox(
+                "online-select-all",
+                all_visible_selected,
+                !visible_playable_keys.is_empty(),
+                &colors,
+            )
+            .aria_label(if all_visible_selected {
+                "取消全选当前筛选后的可播放歌曲"
+            } else {
+                "全选当前筛选后的可播放歌曲"
+            });
+        if !visible_playable_keys.is_empty() {
+            let keys_for_all = visible_playable_keys.clone();
+            select_all_checkbox = select_all_checkbox.on_click(cx.listener(
+                move |this, _, _window, cx| {
+                    this.toggle_online_select_all(keys_for_all.clone(), cx)
+                },
+            ));
+        }
+
         let table_header = div()
             .flex()
             .flex_none()
@@ -1602,19 +1730,68 @@ impl TuneUnsealApp {
             .text_color(colors.muted)
             .border_b_1()
             .border_color(colors.border_subtle)
+            .child(
+                div()
+                    .w(px(24.))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(select_all_checkbox),
+            )
+            .child(div().w(px(28.)).flex_none().child(""))
             .child(div().flex_1().min_w(px(0.)).child("歌曲"))
             .child(div().w(px(100.)).flex_none().child("歌手"))
             .child(div().w(px(110.)).flex_none().child("专辑"))
             .child(div().w(px(48.)).flex_none().child("时长"))
             .child(div().w(px(42.)).flex_none().child("格式"))
             .child(div().w(px(68.)).flex_none().child("大小"))
-            .child(div().w(px(60.)).flex_none().child("来源"));
+            .child(div().w(px(60.)).flex_none().child("来源"))
+            .child(
+                div()
+                    .w(px(34.))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child("下载"),
+            );
 
         let mut list = div().flex().flex_col().gap(px(2.)).flex_none();
         for (index, track) in display_rows.iter().enumerate() {
+            let track_key = track.key();
+            let downloading = self.online_audio_downloading.as_deref() == Some(track_key.as_str());
+            let download_state = self.online_download_states.get(&track_key);
+            let selected = self.online_selected_tracks.contains(&track_key);
             let playable = track.playable;
             let pending = searching && !playable;
             let reason = track.hidden_reason.map(|reason| reason.label()).unwrap_or("");
+
+            let mut play_cell = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(28.))
+                .h(px(28.));
+            if playable && !downloading {
+                let track_for_play = track.clone();
+                play_cell = play_cell.child(
+                    icon_button(
+                        format!("online-play-{index}-{}", track.id),
+                        "play",
+                        16.,
+                        colors.accent,
+                        colors.hover,
+                        6.,
+                    )
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.play_online_track(track_for_play.clone(), cx)
+                    })),
+                );
+            } else if playable && downloading {
+                play_cell = play_cell.child(icon("refresh", 16., colors.accent));
+            } else {
+                play_cell = play_cell.child(icon("play", 16., colors.border));
+            }
 
             let artist = if track.artist.trim().is_empty() {
                 "未知歌手".to_string()
@@ -1657,14 +1834,29 @@ impl TuneUnsealApp {
                         .min_w(px(0.))
                         .truncate()
                         .text_size(px(13.5))
-                        .text_color(if playable || pending {
+                        .text_color(if downloading {
+                            colors.accent
+                        } else if playable || pending {
                             colors.text
                         } else {
                             colors.muted
                         })
                         .child(track.title.clone()),
                 )
-                .when(pending, |el| {
+                .when(downloading, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(colors.accent_soft)
+                            .text_size(px(10.5))
+                            .text_color(colors.accent)
+                            .child("获取音频中…"),
+                    )
+                })
+                .when(!downloading && pending, |el| {
                     el.child(
                         div()
                             .flex_none()
@@ -1677,7 +1869,7 @@ impl TuneUnsealApp {
                             .child("获取直链中…"),
                     )
                 })
-                .when(!searching && !playable, |el| {
+                .when(!downloading && !searching && !playable, |el| {
                     el.child(
                         div()
                             .flex_none()
@@ -1689,16 +1881,147 @@ impl TuneUnsealApp {
                             .text_color(colors.muted)
                             .child(reason),
                     )
-                });
-            let title_cell = div()
+                })
+                .when(
+                    matches!(download_state, Some(OnlineDownloadState::Downloading)),
+                    |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(colors.accent_soft)
+                                .text_size(px(10.5))
+                                .text_color(colors.accent)
+                                .child("下载中…"),
+                        )
+                    },
+                )
+                .when(
+                    matches!(download_state, Some(OnlineDownloadState::Downloaded(_))),
+                    |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(colors.elevated)
+                                .text_size(px(10.5))
+                                .text_color(colors.success)
+                                .child("已下载"),
+                        )
+                    },
+                )
+                .when(
+                    matches!(download_state, Some(OnlineDownloadState::Failed(_))),
+                    |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(colors.elevated)
+                                .text_size(px(10.5))
+                                .text_color(colors.error)
+                                .child("下载失败"),
+                        )
+                    },
+                );
+            let mut title_cell = div()
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .flex_1()
                 .min_w(px(0.))
                 .child(title_line);
+            if let Some(OnlineDownloadState::Failed(message)) = download_state {
+                title_cell = title_cell.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(colors.error)
+                        .child(message.clone()),
+                );
+            }
 
-            let row = div()
+            let mut check_cell = div().w(px(24.)).flex_none().flex().justify_center();
+            if playable {
+                let key_for_toggle = track_key.clone();
+                let checkbox = self
+                    .checkbox(
+                        format!("online-select-{index}-{}", track.id),
+                        selected,
+                        true,
+                        &colors,
+                    )
+                    .aria_label(format!("选择歌曲：{}", track.title))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.toggle_online_track_selected(key_for_toggle.clone(), cx);
+                    }));
+                check_cell = check_cell.child(checkbox);
+            } else {
+                check_cell = check_cell.child(
+                    self.checkbox(
+                        format!("online-select-{index}-{}", track.id),
+                        false,
+                        false,
+                        &colors,
+                    )
+                    .aria_label("不可播放歌曲无法下载"),
+                );
+            }
+
+            let mut download_cell = div()
+                .w(px(34.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center();
+            if playable {
+                match download_state {
+                    Some(OnlineDownloadState::Downloading) => {
+                        download_cell = download_cell.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.))
+                                .rounded(px(RADIUS_SM))
+                                .child(icon("refresh", 16., colors.muted)),
+                        );
+                    }
+                    _ => {
+                        let downloaded =
+                            matches!(download_state, Some(OnlineDownloadState::Downloaded(_)));
+                        let track_for_download = track.clone();
+                        download_cell = download_cell.child(
+                            icon_button(
+                                format!("online-download-{index}-{}", track.id),
+                                "download",
+                                16.,
+                                if downloaded {
+                                    colors.success
+                                } else {
+                                    colors.accent
+                                },
+                                colors.hover,
+                                6.,
+                            )
+                            .aria_label("下载")
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.download_online_track(track_for_download.clone(), cx);
+                            })),
+                        );
+                    }
+                }
+            }
+
+            let mut row = div()
                 .id(format!("online-row-{index}-{}", track.id))
                 .flex()
                 .flex_none()
@@ -1708,6 +2031,8 @@ impl TuneUnsealApp {
                 .px(px(10.))
                 .rounded(px(RADIUS_MD))
                 .hover(move |style| style.bg(colors.hover))
+                .child(check_cell)
+                .child(div().w(px(28.)).flex_none().flex().justify_center().child(play_cell))
                 .child(title_cell)
                 .child(
                     div()
@@ -1766,7 +2091,19 @@ impl TuneUnsealApp {
                                 .text_color(colors.muted)
                                 .child(source_name),
                         ),
+                )
+                .child(download_cell);
+            if playable {
+                let track_for_dbl = track.clone();
+                row = row.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                        if event.click_count >= 2 {
+                            this.play_online_track(track_for_dbl.clone(), cx);
+                        }
+                    }),
                 );
+            }
             list = list.child(row);
         }
         page.child(table_header).child(list).into_any_element()
@@ -3449,7 +3786,7 @@ impl TuneUnsealApp {
         let colors = self.colors();
         let mut page = self
             .page("page-settings", &colors)
-            .child(self.page_header("设置", "外观、系统集成、自动更新与缓存管理", &colors));
+            .child(self.page_header("设置", "外观、系统集成、自动更新、下载与缓存管理", &colors));
 
         // Appearance
         let mut theme_row = div().flex().items_center().gap(px(10.));
@@ -3794,6 +4131,117 @@ impl TuneUnsealApp {
         };
         page = page.child(update_card);
 
+        // Download directory
+        let effective_download_dir =
+            tuneunseal_core::download::effective_download_dir(&self.settings, self.store.data_dir());
+        let download_dir_custom = !self.settings.download_dir.trim().is_empty();
+        let pick_download_button = self.button_with_enabled(
+            "settings-download-pick",
+            if self.download_dir_picking {
+                "选择中…"
+            } else {
+                "选择目录…"
+            },
+            false,
+            !self.download_dir_picking,
+            &colors,
+        );
+        let pick_download_button = if self.download_dir_picking {
+            pick_download_button
+        } else {
+            pick_download_button
+                .on_click(cx.listener(|this, _, _window, cx| this.pick_download_dir(cx)))
+        };
+        let reset_download_button = self.button_with_enabled(
+            "settings-download-reset",
+            "恢复默认",
+            false,
+            download_dir_custom,
+            &colors,
+        );
+        let reset_download_button = if download_dir_custom {
+            reset_download_button
+                .on_click(cx.listener(|this, _, _window, cx| this.reset_download_dir(cx)))
+        } else {
+            reset_download_button
+        };
+        page = page.child(
+            self.card(&colors)
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.text)
+                        .child("下载"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(16.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .text_color(colors.text)
+                                                .child("下载目录"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .bg(colors.elevated)
+                                                .text_size(px(11.))
+                                                .text_color(if download_dir_custom {
+                                                    colors.accent
+                                                } else {
+                                                    colors.muted
+                                                })
+                                                .child(if download_dir_custom {
+                                                    "自定义"
+                                                } else {
+                                                    "使用默认下载目录"
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(colors.muted)
+                                        .child(effective_download_dir.display().to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(pick_download_button)
+                                .child(reset_download_button),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(colors.muted)
+                        .child("在线搜索下载的歌曲会保存到此目录；清空缓存不会删除已下载的文件。"),
+                ),
+        );
+
         // Cache
         page = page.child(
             self.card(&colors)
@@ -3814,7 +4262,7 @@ impl TuneUnsealApp {
                     div()
                         .text_size(px(12.))
                         .text_color(colors.muted)
-                        .child("清理更新包等临时缓存，不影响曲库、歌单与设置。"),
+                        .child("清理远程音频缓存、历史解密缓存与更新包缓存，不影响曲库、歌单、已下载文件与设置。"),
                 )
                 .child(
                     self.button("settings-clear-cache", "清空缓存", false, &colors)
@@ -3938,7 +4386,7 @@ impl TuneUnsealApp {
                 div()
                     .text_size(px(11.5))
                     .text_color(colors.muted)
-                    .child("清空本地数据将删除设置、曲库索引、歌单、收藏、历史、插件配置与授权及缓存，但不会删除磁盘上的音乐文件。"),
+                    .child("清空本地数据将删除设置、曲库索引、歌单、收藏、历史、插件配置与授权及缓存，但不会删除磁盘上的音乐文件及数据目录下 downloads 文件夹中的已下载歌曲。"),
             )
             .child(
                 div()

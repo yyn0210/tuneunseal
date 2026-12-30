@@ -1,10 +1,12 @@
 //! TuneUnseal core library: domain models, local library, queue, plugin host and updates.
 
 pub mod cover;
+pub mod download;
 pub mod library;
 pub mod lyrics;
 pub mod m3u;
 pub mod model;
+mod net_guard;
 pub mod online;
 pub mod playlist;
 pub mod plugins;
@@ -37,6 +39,22 @@ pub enum CoreError {
     Http(String),
     #[error("{0}")]
     Other(String),
+}
+
+impl CoreError {
+    /// Error text without the variant label (`网络错误：`, `HTTP 错误：`, ...),
+    /// for callers that wrap the failure under one operation-specific prefix.
+    pub(crate) fn detail(&self) -> String {
+        match self {
+            CoreError::Io(err) => err.to_string(),
+            CoreError::Json(err) => err.to_string(),
+            CoreError::InvalidInput(message)
+            | CoreError::NotFound(message)
+            | CoreError::Network(message)
+            | CoreError::Http(message)
+            | CoreError::Other(message) => message.clone(),
+        }
+    }
 }
 
 /// Write `bytes` to `path` atomically via a temporary file in the same directory.

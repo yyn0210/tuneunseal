@@ -6293,7 +6293,7 @@ dependencies = [
 
 [[package]]
 name = "tuneunseal-app"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "gpui",
@@ -6305,12 +6305,13 @@ dependencies = [
  "tuneunseal-core",
  "tuneunseal-player",
  "unicode-segmentation",
+ "wat",
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "tuneunseal-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "directories",
  "encoding_rs",
@@ -6333,7 +6334,7 @@ dependencies = [
 
 [[package]]
 name = "tuneunseal-player"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "rodio",
  "rustfft",

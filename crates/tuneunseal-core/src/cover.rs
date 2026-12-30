@@ -1,11 +1,21 @@
-//! Album cover fetching and validation.
+//! Album cover fetching, validation and embedding into audio files.
 //!
 //! Covers fetched from remote URLs are validated by HTTP status, content type
-//! and image magic bytes. The host only reads images into memory for display;
-//! it never embeds them into audio files or writes online media to disk.
+//! and image magic bytes before being embedded into the primary tag of an audio
+//! file (ID3v2 APIC for MP3, FLAC PICTURE, and lofty-supported MP4/OGG tags).
+//! Embedding always works on a temporary copy so a failed write never damages
+//! the original audio bytes.
 
 use crate::CoreError;
+use lofty::config::WriteOptions;
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::picture::{MimeType, Picture, PictureType};
+use lofty::probe::Probe;
+use lofty::tag::Tag;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Maximum accepted cover image size.
@@ -27,7 +37,9 @@ pub(crate) const TEST_PNG_1X1: &[u8] = &[
     0x42, 0x60, 0x82,
 ];
 
-/// Image formats accepted for cover art.
+static COVER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Image formats accepted for embedded cover art.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoverFormat {
     Jpeg,
@@ -37,7 +49,7 @@ pub enum CoverFormat {
 }
 
 impl CoverFormat {
-    /// MIME type of the image format.
+    /// MIME type stored in audio tags.
     pub fn mime(self) -> &'static str {
         match self {
             CoverFormat::Jpeg => "image/jpeg",
@@ -62,9 +74,18 @@ impl CoverFormat {
             None
         }
     }
+
+    fn lofty_mime(self) -> MimeType {
+        match self {
+            CoverFormat::Jpeg => MimeType::Jpeg,
+            CoverFormat::Png => MimeType::Png,
+            CoverFormat::Gif => MimeType::Gif,
+            CoverFormat::WebP => MimeType::Unknown("image/webp".to_string()),
+        }
+    }
 }
 
-/// A validated cover image held in memory.
+/// A validated cover image ready to embed into audio tags.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoverImage {
     pub bytes: Vec<u8>,
@@ -103,10 +124,21 @@ fn is_acceptable_cover_content_type(content_type: &str) -> bool {
 }
 
 /// Fetch and validate a remote cover image with bounded time and size.
+/// Private/loopback hosts are blocked; see [`fetch_cover_with_options`].
 pub fn fetch_cover(
     url: &str,
     connect_timeout: Duration,
     total_timeout: Duration,
+) -> Result<CoverImage, CoreError> {
+    fetch_cover_with_options(url, connect_timeout, total_timeout, false)
+}
+
+/// Like [`fetch_cover`], with an escape hatch for local mock servers in tests.
+pub(crate) fn fetch_cover_with_options(
+    url: &str,
+    connect_timeout: Duration,
+    total_timeout: Duration,
+    allow_private_network: bool,
 ) -> Result<CoverImage, CoreError> {
     let url = url.trim();
     if !crate::model::is_valid_http_url(url) {
@@ -114,13 +146,20 @@ pub fn fetch_cover(
             "封面地址不是有效的 http/https URL".to_string(),
         ));
     }
-    let client = crate::http_client(connect_timeout, total_timeout)?;
-    let mut response = client.get(url).send().map_err(|err| {
-        if err.is_timeout() {
+    let mut response = crate::net_guard::get(
+        url,
+        reqwest::header::HeaderMap::new(),
+        crate::net_guard::GuardedGetOptions {
+            connect_timeout,
+            total_timeout,
+            allow_private_network,
+        },
+    )
+    .map_err(|err| match err {
+        CoreError::Network(_) if err.detail() == "请求超时" => {
             CoreError::Network("下载封面超时".to_string())
-        } else {
-            CoreError::Network(format!("下载封面失败：{err}"))
         }
+        other => other,
     })?;
     let status = response.status();
     if !status.is_success() {
@@ -167,6 +206,100 @@ pub fn fetch_cover(
     CoverImage::validate(bytes)
 }
 
+fn cover_temp_path(path: &Path, ext: &str) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let seq = COVER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let ext = if ext.is_empty() {
+        "audio".to_string()
+    } else {
+        ext
+    };
+    parent.join(format!(
+        ".tuneunseal-cover-{}-{}-{seq}.{ext}",
+        std::process::id(),
+        crate::model::now_ms()
+    ))
+}
+
+fn read_tagged(path: &Path) -> Result<lofty::file::TaggedFile, CoreError> {
+    let probe = Probe::open(path)
+        .map_err(|err| CoreError::Other(format!("读取音频标签失败：{err}")))?
+        .guess_file_type()
+        .map_err(|err| CoreError::Other(format!("识别音频格式失败：{err}")))?;
+    probe
+        .read()
+        .map_err(|err| CoreError::Other(format!("读取音频标签失败：{err}")))
+}
+
+/// Embed `cover` as the front cover picture in `path`.
+///
+/// The file identified by `ext` is modified on a temporary copy in the same
+/// directory, re-read for verification, and only then atomically replaced. Any
+/// failure removes the temporary file and leaves the original bytes untouched.
+pub fn embed_cover_in_file(path: &Path, ext: &str, cover: &CoverImage) -> Result<(), CoreError> {
+    if !path.is_file() {
+        return Err(CoreError::NotFound(format!(
+            "音频文件不存在：{}",
+            path.display()
+        )));
+    }
+    let tmp = cover_temp_path(path, ext);
+    let write_result = (|| -> Result<(), CoreError> {
+        fs::copy(path, &tmp)
+            .map_err(|err| CoreError::Other(format!("准备封面嵌入副本失败：{err}")))?;
+        let mut tagged = read_tagged(&tmp)?;
+        let tag_type = tagged.primary_tag_type();
+        if tagged.primary_tag_mut().is_none() {
+            tagged.insert_tag(Tag::new(tag_type));
+        }
+        let tag = tagged
+            .primary_tag_mut()
+            .ok_or_else(|| CoreError::Other("该音频格式不支持写入封面".to_string()))?;
+        while !tag.pictures().is_empty() {
+            tag.remove_picture(0);
+        }
+        let picture = Picture::unchecked(cover.bytes.clone())
+            .pic_type(PictureType::CoverFront)
+            .mime_type(cover.format.lofty_mime())
+            .build();
+        tag.push_picture(picture);
+        tagged
+            .save_to_path(&tmp, WriteOptions::default())
+            .map_err(|err| CoreError::Other(format!("写入封面失败：{err}")))?;
+
+        // Re-read the written copy to confirm the picture survived encoding.
+        let check = read_tagged(&tmp)?;
+        let tag = check
+            .primary_tag()
+            .or_else(|| check.first_tag())
+            .ok_or_else(|| CoreError::Other("校验封面失败：未找到音频标签".to_string()))?;
+        let picture = tag
+            .pictures()
+            .first()
+            .ok_or_else(|| CoreError::Other("校验封面失败：未找到已嵌入的封面".to_string()))?;
+        if tag.pictures().len() != 1 || picture.data() != cover.bytes.as_slice() {
+            return Err(CoreError::Other(
+                "校验封面失败：嵌入的封面数据不一致".to_string(),
+            ));
+        }
+        Ok(())
+    })();
+    match write_result {
+        Ok(()) => {
+            if let Err(err) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(CoreError::Other(format!("替换音频文件失败：{err}")));
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +316,12 @@ mod tests {
             0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9,
         ]);
         bytes
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tuneunseal-player/tests/fixtures/audio")
+            .join(name)
     }
 
     #[test]
@@ -261,8 +400,14 @@ mod tests {
             "/slow.jpg",
             resp(200, "image/jpeg", jpeg_cover()).with_delay(Duration::from_millis(600)),
         );
-        let fast =
-            |url: String| fetch_cover(&url, Duration::from_millis(300), Duration::from_millis(300));
+        let fast = |url: String| {
+            fetch_cover_with_options(
+                &url,
+                Duration::from_millis(300),
+                Duration::from_millis(300),
+                true,
+            )
+        };
 
         let ok = fast(server.url("/cover.png")).unwrap();
         assert_eq!(ok.bytes, PNG_1X1);
@@ -289,5 +434,83 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("http"), "{err}");
+    }
+
+    fn cover() -> CoverImage {
+        CoverImage::validate(PNG_1X1.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn embeds_cover_in_mp3_flac_m4a_and_ogg_and_replaces_existing_pictures() {
+        for name in ["music.mp3", "music.flac", "music.m4a", "beep3.ogg"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            fs::copy(fixture(name), &path).unwrap();
+            let ext = path.extension().unwrap().to_str().unwrap().to_string();
+
+            embed_cover_in_file(&path, &ext, &cover())
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            let tagged = lofty::read_from_path(&path).unwrap();
+            let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).unwrap();
+            assert_eq!(tag.pictures().len(), 1, "{name}");
+            assert_eq!(tag.pictures()[0].data(), PNG_1X1);
+            if name != "music.m4a" {
+                assert_eq!(
+                    tag.pictures()[0].pic_type(),
+                    PictureType::CoverFront,
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                tag.pictures()[0].mime_type().map(|mime| mime.as_str()),
+                Some("image/png"),
+                "{name}"
+            );
+
+            // Replacing with a different image must not duplicate the old cover.
+            let replacement = CoverImage::validate(jpeg_cover()).unwrap();
+            embed_cover_in_file(&path, &ext, &replacement)
+                .unwrap_or_else(|err| panic!("{name} replace: {err}"));
+            let tagged = lofty::read_from_path(&path).unwrap();
+            let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).unwrap();
+            assert_eq!(tag.pictures().len(), 1, "{name}");
+            assert_eq!(tag.pictures()[0].data(), jpeg_cover());
+            if name != "music.m4a" {
+                assert_eq!(
+                    tag.pictures()[0].pic_type(),
+                    PictureType::CoverFront,
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                tag.pictures()[0].mime_type().map(|mime| mime.as_str()),
+                Some("image/jpeg"),
+                "{name}"
+            );
+
+            let leftovers: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .filter(|entry| entry != name)
+                .collect();
+            assert!(leftovers.is_empty(), "{name}: {leftovers:?}");
+        }
+    }
+
+    #[test]
+    fn embed_failure_leaves_invalid_audio_bytes_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-audio.part");
+        let original = vec![b'x'; 64 * 1024];
+        fs::write(&path, &original).unwrap();
+        let err = embed_cover_in_file(&path, "mp3", &cover()).unwrap_err();
+        assert!(
+            err.to_string().contains("封面") || err.to_string().contains("音频"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let leftovers: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(leftovers.len(), 1);
     }
 }

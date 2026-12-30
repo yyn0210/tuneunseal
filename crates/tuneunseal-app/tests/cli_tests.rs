@@ -65,7 +65,7 @@ fn help_and_version_exit_zero() {
     let version = run(data.path(), &["--version"]);
     assert!(version.status.success());
     let text = String::from_utf8_lossy(&version.stdout);
-    assert!(text.trim() == "tuneunseal 0.6.0", "unexpected version output: {text:?}");
+    assert!(text.trim() == "tuneunseal 0.6.1", "unexpected version output: {text:?}");
 }
 
 #[test]

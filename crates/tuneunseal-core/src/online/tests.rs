@@ -1,6 +1,8 @@
 use super::*;
 use crate::model::Settings;
 use crate::plugins::{PluginManager, CAPABILITY_ONLINE_SEARCH};
+use crate::test_support::{resp, MockServer};
+use lofty::file::TaggedFileExt;
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -162,6 +164,8 @@ fn test_config(data_dir: &Path) -> OnlineConfig {
     config.timeouts.probe = Duration::from_millis(800);
     config.timeouts.probe_budget = Duration::from_secs(2);
     config.timeouts.resolve = Duration::from_secs(2);
+    // Local MockServer endpoints use loopback addresses.
+    config.allow_private_network = true;
     config
 }
 
@@ -672,4 +676,156 @@ fn resolve_playback_uses_plugin_plugin_data_and_metadata() {
     track.stream_url = Some("https://cdn.example/fallback.mp3".into());
     let err = resolve_online_track_stream("alpha", &track, &disabled_config).unwrap_err();
     assert!(err.to_string().contains("未安装或已停用"), "{err}");
+}
+
+#[test]
+fn acquire_audio_uses_host_download_cache_path_and_validates_size() {
+    let server = MockServer::start();
+    let body = vec![0x5Au8; MIN_DOWNLOADED_BYTES as usize + 4096];
+    server.add("/song.mp3", resp(200, "audio/mpeg", body.clone()));
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let resolve = ok_envelope(json!({
+        "stream_url": server.url("/song.mp3"),
+        "format": "mp3",
+        "size_bytes": 4_000_000
+    }));
+    install_plugin_with_behavior(
+        data_dir,
+        "demo",
+        "酷我插件",
+        &ok_envelope(json!({"tracks": []})),
+        &resolve,
+        ResolveMode::Ok,
+    );
+    let mut config = test_config(data_dir);
+    config.timeouts.download = Duration::from_secs(3);
+    let track = OnlineTrack {
+        source_id: "demo".into(),
+        id: "cache-1".into(),
+        title: "缓存曲目".into(),
+        artist: "歌手".into(),
+        album: "专辑".into(),
+        duration_ms: 200_000,
+        format: "mp3".into(),
+        size_bytes: 4_000_000,
+        cover_url: None,
+        stream_url: None,
+        playable: true,
+        hidden_reason: None,
+        plugin_data: None,
+    };
+    let cache = TempDir::new().unwrap();
+    let cached = acquire_online_audio(&track, cache.path(), &config).unwrap();
+    let relative = cached
+        .strip_prefix(cache.path())
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert!(relative.starts_with("remote/demo/"), "{relative}");
+    assert_eq!(fs::read(&cached).unwrap(), body);
+    let requests_after_first = server.requests().len();
+    // Second call reuses the cache without another HTTP request.
+    let again = acquire_online_audio(&track, cache.path(), &config).unwrap();
+    assert_eq!(again, cached);
+    assert_eq!(server.requests().len(), requests_after_first);
+
+    // Short audio is rejected and removed from the cache.
+    server.add("/short.mp3", resp(200, "audio/mpeg", vec![1u8; 1024]));
+    let short_resolve = ok_envelope(json!({
+        "stream_url": server.url("/short.mp3"),
+        "format": "mp3",
+        "size_bytes": 4_000_000
+    }));
+    install_plugin_with_behavior(
+        data_dir,
+        "short",
+        "短视频插件",
+        &ok_envelope(json!({"tracks": []})),
+        &short_resolve,
+        ResolveMode::Ok,
+    );
+    let mut short_track = track.clone();
+    short_track.source_id = "short".into();
+    let err = acquire_online_audio(&short_track, cache.path(), &config).unwrap_err();
+    let text = err.to_string();
+    assert!(text.starts_with("获取音频失败："), "{text}");
+    assert_eq!(text.matches("获取音频失败：").count(), 1, "{text}");
+    assert!(text.contains("音频过短"), "{text}");
+    let short_dir = cache.path().join("remote").join("short");
+    assert!(
+        !short_dir.exists() || fs::read_dir(&short_dir).unwrap().next().is_none(),
+        "short audio must not remain cached"
+    );
+
+    // Unknown sources cannot be acquired.
+    let mut unknown = track.clone();
+    unknown.source_id = "missing".into();
+    let err = acquire_online_audio(&unknown, cache.path(), &config).unwrap_err();
+    let text = err.to_string();
+    assert!(text.starts_with("获取音频失败："), "{text}");
+    assert_eq!(text.matches("获取音频失败：").count(), 1, "{text}");
+    assert!(text.contains("未安装或已停用"), "{text}");
+}
+
+#[test]
+fn download_embeds_cover_from_resolve_response() {
+    let server = MockServer::start();
+    let mp3 = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tuneunseal-player/tests/fixtures/audio/music.mp3"),
+    )
+    .unwrap();
+    server.add("/audio", resp(200, "audio/mpeg", mp3.clone()));
+    server.add(
+        "/cover.png",
+        resp(200, "image/png", crate::cover::TEST_PNG_1X1.to_vec()),
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let resolve = ok_envelope(json!({
+        "stream_url": server.url("/audio"),
+        "format": "mp3",
+        "size_bytes": 4_000_000,
+        "cover_url": server.url("/cover.png")
+    }));
+    install_plugin_with_behavior(
+        data_dir,
+        "demo",
+        "酷我插件",
+        &ok_envelope(json!({"tracks": []})),
+        &resolve,
+        ResolveMode::Ok,
+    );
+    let mut config = test_config(data_dir);
+    config.timeouts.download = Duration::from_secs(3);
+    let track = OnlineTrack {
+        source_id: "demo".into(),
+        id: "download-cover".into(),
+        title: "带封面曲目".into(),
+        artist: "示例歌手".into(),
+        album: "专辑".into(),
+        duration_ms: 240_000,
+        format: "mp3".into(),
+        size_bytes: 4_000_000,
+        cover_url: None,
+        stream_url: None,
+        playable: true,
+        hidden_reason: None,
+        plugin_data: None,
+    };
+    let out_dir = TempDir::new().unwrap();
+    let outcome =
+        crate::download::download_online_track_with_report(&track, out_dir.path(), &config)
+            .unwrap();
+    assert_eq!(outcome.cover_warning, None);
+    assert_eq!(
+        outcome.path.extension().and_then(|e| e.to_str()),
+        Some("mp3")
+    );
+    assert!(fs::read(&outcome.path).unwrap().len() >= mp3.len());
+    let tagged = lofty::read_from_path(&outcome.path).unwrap();
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).unwrap();
+    assert_eq!(tag.pictures().len(), 1);
+    assert_eq!(tag.pictures()[0].data(), crate::cover::TEST_PNG_1X1);
 }

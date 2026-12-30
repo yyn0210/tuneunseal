@@ -9,12 +9,13 @@ use gpui::{
     Pixels, Render, ScrollHandle, Size, Window,
 };
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tuneunseal_core::download;
 use tuneunseal_core::library::{self, ScanReport};
 use tuneunseal_core::m3u;
 use tuneunseal_core::model::{sanitize_session, SessionState};
@@ -66,6 +67,28 @@ pub enum AppEvent {
     OnlineSearchDone {
         search_id: u64,
         result: OnlineSearchResult,
+    },
+    OnlineAudioReady {
+        search_id: u64,
+        track_key: String,
+        track: OnlineTrack,
+        result: Result<PathBuf, String>,
+    },
+    OnlineDownloadFinished {
+        search_id: u64,
+        batch: bool,
+        track_key: String,
+        result: Result<download::DownloadOutcome, String>,
+    },
+    OnlineBatchDownloadFinished {
+        success: usize,
+        failure: usize,
+        cover_warnings: usize,
+        first_cover_warning: Option<String>,
+        first_error: Option<String>,
+    },
+    DownloadDirPicked {
+        path: Option<PathBuf>,
     },
     UpdateChecked { result: Result<UpdateCheck, String> },
     UpdateDownloaded { manifest: UpdateManifest, result: Result<PathBuf, String> },
@@ -142,6 +165,11 @@ pub struct TuneUnsealApp {
     pub(crate) online_results: Vec<OnlineTrack>,
     pub(crate) online_errors: Vec<OnlineSourceError>,
     pub(crate) online_show_hidden: bool,
+    pub(crate) online_audio_downloading: Option<String>,
+    pub(crate) online_selected_tracks: BTreeSet<String>,
+    pub(crate) online_download_states: BTreeMap<String, OnlineDownloadState>,
+    pub(crate) online_download_in_flight: BTreeSet<String>,
+    pub(crate) download_dir_picking: bool,
     pub(crate) playlist_name_input: Entity<TextInput>,
     pub(crate) update_url_input: Entity<TextInput>,
     pub(crate) tag_title_input: Entity<TextInput>,
@@ -433,6 +461,11 @@ impl TuneUnsealApp {
             online_results: Vec::new(),
             online_errors: Vec::new(),
             online_show_hidden: false,
+            online_audio_downloading: None,
+            online_selected_tracks: BTreeSet::new(),
+            online_download_states: BTreeMap::new(),
+            online_download_in_flight: BTreeSet::new(),
+            download_dir_picking: false,
             playlist_name_input,
             update_url_input,
             tag_title_input,
@@ -1732,6 +1765,9 @@ impl TuneUnsealApp {
         self.online_preview.clear();
         self.online_results.clear();
         self.online_errors.clear();
+        self.online_audio_downloading = None;
+        self.online_selected_tracks.clear();
+        self.online_download_states.clear();
     }
 
     fn refresh_plugins(&mut self, cx: &mut Context<Self>) {
@@ -2744,6 +2780,11 @@ impl TuneUnsealApp {
         self.online_preview.clear();
         self.online_results.clear();
         self.online_errors.clear();
+        self.online_audio_downloading = None;
+        // New search generation: selection and inline download states reset,
+        // while already running download tasks keep writing in the background.
+        self.online_selected_tracks.clear();
+        self.online_download_states.clear();
         let options = OnlineSearchOptions {
             sources,
             query: query.clone(),
@@ -2806,6 +2847,215 @@ impl TuneUnsealApp {
         self.online_filter_input
             .update(cx, |input, cx| input.clear(window, cx));
         self.online_filter_text.clear();
+        cx.notify();
+    }
+
+    pub fn play_online_track(&mut self, track: OnlineTrack, cx: &mut Context<Self>) {
+        if !track.playable || self.online_audio_downloading.is_some() {
+            return;
+        }
+        let key = track.key();
+        let search_id = self.online_search_id;
+        self.online_audio_downloading = Some(key.clone());
+        self.set_status(StatusMessage::info(format!("获取音频中…：{}", track.title)));
+        let tx = self.events_tx.clone();
+        let cache_dir = self.store.cache_dir().to_path_buf();
+        let config = self.online_config();
+        std::thread::spawn(move || {
+            let result = online::acquire_online_audio(&track, &cache_dir, &config)
+                .map_err(|err| err.to_string());
+            let _ = tx.send(AppEvent::OnlineAudioReady {
+                search_id,
+                track_key: key,
+                track,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    fn current_online_tracks(&self) -> &[OnlineTrack] {
+        if self.online_searching {
+            &self.online_preview
+        } else {
+            &self.online_results
+        }
+    }
+
+    pub fn toggle_online_track_selected(&mut self, track_key: String, cx: &mut Context<Self>) {
+        toggle_online_track_selected(&mut self.online_selected_tracks, &track_key);
+        cx.notify();
+    }
+
+    pub fn toggle_online_select_all(
+        &mut self,
+        visible_playable_keys: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        toggle_online_select_all(
+            &mut self.online_selected_tracks,
+            &visible_playable_keys,
+        );
+        cx.notify();
+    }
+
+    /// Download one playable online search row into the effective download
+    /// directory. Duplicate clicks for the same in-flight track are ignored.
+    pub fn download_online_track(&mut self, track: OnlineTrack, cx: &mut Context<Self>) {
+        if !track.playable {
+            return;
+        }
+        let track_key = track.key();
+        if !begin_online_download_task(
+            &mut self.online_download_in_flight,
+            &mut self.online_download_states,
+            &track_key,
+        ) {
+            return;
+        }
+        let search_id = self.online_search_id;
+        let download_dir =
+            download::effective_download_dir(&self.settings, self.store.data_dir());
+        let config = self.online_config();
+        let tx = self.events_tx.clone();
+        self.set_status(StatusMessage::info(format!("正在下载：{}", track.title)));
+        std::thread::spawn(move || {
+            let result = download::download_online_track_with_report(&track, &download_dir, &config)
+                .map_err(|err| err.to_string());
+            let _ = tx.send(AppEvent::OnlineDownloadFinished {
+                search_id,
+                batch: false,
+                track_key,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    /// Download all selected playable tracks with a per-invocation bounded
+    /// worker pool (up to 3 concurrent downloads) in background threads.
+    /// Separate batch invocations and single-track downloads do not share a
+    /// global concurrency limit.
+    pub fn download_selected_online_tracks(&mut self, cx: &mut Context<Self>) {
+        let tracks: Vec<OnlineTrack> = self
+            .current_online_tracks()
+            .iter()
+            .filter(|track| {
+                track.playable && self.online_selected_tracks.contains(&track.key())
+            })
+            .cloned()
+            .collect();
+        if tracks.is_empty() {
+            self.set_status(StatusMessage::info("没有可下载的已选歌曲"));
+            cx.notify();
+            return;
+        }
+        let mut jobs = Vec::new();
+        for track in tracks {
+            let track_key = track.key();
+            if begin_online_download_task(
+                &mut self.online_download_in_flight,
+                &mut self.online_download_states,
+                &track_key,
+            ) {
+                jobs.push((track_key, track));
+            }
+        }
+        if jobs.is_empty() {
+            self.set_status(StatusMessage::info("所选歌曲正在下载中"));
+            cx.notify();
+            return;
+        }
+        let job_count = jobs.len();
+        let search_id = self.online_search_id;
+        let download_dir =
+            download::effective_download_dir(&self.settings, self.store.data_dir());
+        let config = self.online_config();
+        let tx = self.events_tx.clone();
+        self.set_status(StatusMessage::info(format!(
+            "开始下载 {job_count} 首歌曲…"
+        )));
+        std::thread::spawn(move || {
+            let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
+            let worker_count = 3usize.min(job_count);
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let queue = Arc::clone(&queue);
+                let worker_tx = tx.clone();
+                let dir = download_dir.clone();
+                let worker_config = config.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut success = 0usize;
+                    let mut failure = 0usize;
+                    let mut cover_warnings = 0usize;
+                    let mut first_cover_warning: Option<String> = None;
+                    let mut first_error: Option<String> = None;
+                    loop {
+                        let next = {
+                            match queue.lock() {
+                                Ok(mut guard) => guard.pop_front(),
+                                Err(_) => None,
+                            }
+                        };
+                        let Some((track_key, track)) = next else {
+                            break;
+                        };
+                        let result =
+                            download::download_online_track_with_report(&track, &dir, &worker_config)
+                                .map_err(|err| err.to_string());
+                        match &result {
+                            Ok(outcome) => {
+                                success += 1;
+                                if let Some(warning) = &outcome.cover_warning {
+                                    cover_warnings += 1;
+                                    if first_cover_warning.is_none() {
+                                        first_cover_warning = Some(warning.clone());
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                failure += 1;
+                                if first_error.is_none() {
+                                    first_error = Some(err.clone());
+                                }
+                            }
+                        }
+                        let _ = worker_tx.send(AppEvent::OnlineDownloadFinished {
+                            search_id,
+                            batch: true,
+                            track_key,
+                            result,
+                        });
+                    }
+                    (success, failure, cover_warnings, first_error, first_cover_warning)
+                }));
+            }
+            let mut success = 0usize;
+            let mut failure = 0usize;
+            let mut cover_warnings = 0usize;
+            let mut first_error: Option<String> = None;
+            let mut first_cover_warning: Option<String> = None;
+            for handle in handles {
+                if let Ok((ok, failed, warned, error, cover_warning)) = handle.join() {
+                    success += ok;
+                    failure += failed;
+                    cover_warnings += warned;
+                    if first_error.is_none() {
+                        first_error = error;
+                    }
+                    if first_cover_warning.is_none() {
+                        first_cover_warning = cover_warning;
+                    }
+                }
+            }
+            let _ = tx.send(AppEvent::OnlineBatchDownloadFinished {
+                success,
+                failure,
+                cover_warnings,
+                first_cover_warning,
+                first_error,
+            });
+        });
         cx.notify();
     }
 
@@ -2898,6 +3148,53 @@ impl TuneUnsealApp {
             Ok(count) => self.set_status(StatusMessage::success(format!("已清空缓存（删除 {count} 个文件）"))),
             Err(err) => self.set_status(StatusMessage::error(format!("清空缓存失败：{err}"))),
         }
+        cx.notify();
+    }
+
+    fn commit_download_dir(&mut self, next: String, success_text: &str) {
+        let previous = std::mem::replace(&mut self.settings.download_dir, next);
+        self.settings.sanitize();
+        match self.store.save_settings(&self.settings) {
+            Ok(()) => self.set_status(StatusMessage::success(success_text)),
+            Err(err) => {
+                self.settings.download_dir = previous;
+                self.set_status(StatusMessage::error(format!(
+                    "保存下载目录失败：{err}"
+                )));
+            }
+        }
+    }
+
+    pub fn pick_download_dir(&mut self, cx: &mut Context<Self>) {
+        if self.download_dir_picking {
+            return;
+        }
+        self.download_dir_picking = true;
+        let initial = download::effective_download_dir(&self.settings, self.store.data_dir());
+        let fallback = self.store.data_dir().to_path_buf();
+        let tx = self.events_tx.clone();
+        std::thread::spawn(move || {
+            // Open the picker at the effective directory even before the first
+            // download has created the default folder.
+            let start = if std::fs::create_dir_all(&initial).is_ok() {
+                initial
+            } else {
+                fallback
+            };
+            let picked = rfd::FileDialog::new()
+                .set_title("选择下载目录")
+                .set_directory(&start)
+                .pick_folder();
+            let _ = tx.send(AppEvent::DownloadDirPicked { path: picked });
+        });
+        cx.notify();
+    }
+
+    pub fn reset_download_dir(&mut self, cx: &mut Context<Self>) {
+        if self.settings.download_dir.trim().is_empty() {
+            return;
+        }
+        self.commit_download_dir(String::new(), "已恢复默认下载目录");
         cx.notify();
     }
 
@@ -3624,6 +3921,112 @@ impl TuneUnsealApp {
                     }
                     self.set_status(StatusMessage::success(text));
                 }
+            }
+            AppEvent::OnlineAudioReady {
+                search_id,
+                track_key,
+                track,
+                result,
+            } => {
+                // Ignore completions from a superseded search or download request
+                // instead of letting them overwrite the current state / playback.
+                if search_id != self.online_search_id
+                    || self.online_audio_downloading.as_deref() != Some(track_key.as_str())
+                {
+                    return;
+                }
+                self.online_audio_downloading = None;
+                match result {
+                    Ok(path) => {
+                        let name = self.online_source_display_name(&track.source_id);
+                        let item = online_queue_item(&track, &name, path);
+                        self.queue_items = vec![item.clone()];
+                        self.engine.play_queue(vec![item], 0);
+                        self.session_dirty = true;
+                        self.set_status(StatusMessage::info(format!(
+                            "正在播放：{}",
+                            track.title
+                        )));
+                    }
+                    Err(err) => {
+                        self.set_status(StatusMessage::error(err));
+                    }
+                }
+            }
+            AppEvent::OnlineDownloadFinished {
+                search_id,
+                batch,
+                track_key,
+                result,
+            } => {
+                let state_result = result
+                    .as_ref()
+                    .map(|outcome| outcome.path.clone())
+                    .map_err(|err| err.clone());
+                let state = finish_online_download_task(
+                    &mut self.online_download_in_flight,
+                    &mut self.online_download_states,
+                    self.online_search_id,
+                    search_id,
+                    &track_key,
+                    &state_result,
+                );
+                let cover_warning = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|outcome| outcome.cover_warning.clone());
+                if !batch {
+                    match state {
+                        OnlineDownloadState::Downloaded(file_name) => {
+                            let mut text = format!("已下载：{file_name}");
+                            if let Some(warning) = cover_warning {
+                                text.push_str(&format!("（封面未嵌入：{warning}）"));
+                            }
+                            self.set_status(StatusMessage::success(text));
+                        }
+                        OnlineDownloadState::Failed(message) => {
+                            self.set_status(StatusMessage::error(message));
+                        }
+                        OnlineDownloadState::Downloading => {}
+                    }
+                }
+            }
+            AppEvent::OnlineBatchDownloadFinished {
+                success,
+                failure,
+                cover_warnings,
+                first_cover_warning,
+                first_error,
+            } => {
+                let mut text = format!("批量下载完成：成功 {success} 首，失败 {failure} 首");
+                if cover_warnings > 0 {
+                    text.push_str(&format!("，封面未嵌入 {cover_warnings} 首"));
+                    if let Some(warning) = first_cover_warning {
+                        text.push_str(&format!("（{warning}）"));
+                    }
+                }
+                if failure == 0 {
+                    self.set_status(StatusMessage::success(text));
+                } else {
+                    if let Some(error) = first_error {
+                        text.push_str(&format!("（{error}）"));
+                    }
+                    self.set_status(StatusMessage::error(text));
+                }
+            }
+            AppEvent::DownloadDirPicked { path } => {
+                self.download_dir_picking = false;
+                let Some(path) = path else {
+                    return;
+                };
+                let value = path.to_string_lossy().to_string();
+                if !download::is_absolute_download_dir(&value) {
+                    self.set_status(StatusMessage::error(
+                        "选择的下载目录无效：必须是绝对路径",
+                    ));
+                    return;
+                }
+                self.commit_download_dir(value, "下载目录已更新");
             }
             AppEvent::PluginInstallCancelled => {
                 self.plugin_installing = false;

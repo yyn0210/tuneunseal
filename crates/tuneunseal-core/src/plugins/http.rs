@@ -11,11 +11,14 @@ use crate::plugins::permissions::{
     GrantMode, PermissionPrompter, PermissionRequest, PluginGrants,
 };
 use crate::plugins::PluginErrorInfo;
+use crate::net_guard::{resolve_safe_host, HostResolveError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
+
+pub use crate::net_guard::is_blocked_ip;
 
 pub const MAX_HTTP_HEADERS: usize = 32;
 pub const MAX_HTTP_HEADER_NAME: usize = 64;
@@ -52,55 +55,6 @@ impl Default for HttpPolicy {
     }
 }
 
-/// True when an IP address is loopback, private, link-local, unspecified,
-/// multicast, broadcast or CGNAT. Plugins may never reach these.
-pub fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_ipv4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_blocked_ipv4(mapped);
-            }
-            let segments = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segments[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
-                || (segments[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || (segments[0] & 0xffc0) == 0xfec0 // site-local fec0::/10 (deprecated)
-                || (segments[0] == 0x2001 && segments[1] == 0x0db8) // documentation
-        }
-    }
-}
-
-fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || (octets[0] == 100 && (octets[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
-        || octets[0] == 0 // "this network" 0.0.0.0/8
-}
-
-fn host_is_local_name(host: &str) -> bool {
-    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let unbracketed = lower
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&lower);
-    if unbracketed == "localhost" || unbracketed.ends_with(".localhost") {
-        return true;
-    }
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        return is_blocked_ip(ip);
-    }
-    false
-}
-
 /// Validate the host address and resolve it when needed. Returns `None` when
 /// no pinning is needed (literal IP or test escape hatch), otherwise the
 /// first resolved address to pin in the HTTP client.
@@ -109,36 +63,10 @@ fn resolve_safe_address(
     port: u16,
     policy: &HttpPolicy,
 ) -> Result<Option<SocketAddr>, PluginErrorInfo> {
-    if policy.allow_private_network {
-        return Ok(None);
-    }
-    if host_is_local_name(host) {
-        return Err(err(
-            "blocked_address",
-            format!("禁止访问本机、内网或链路本地地址：{host}"),
-        ));
-    }
-    let unbracketed = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if unbracketed.parse::<IpAddr>().is_ok() {
-        return Ok(None);
-    }
-    let addrs: Vec<SocketAddr> = (unbracketed.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| err("http_error", format!("解析主机地址失败（{host}）：{e}")))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(err("http_error", format!("无法解析主机地址：{host}")));
-    }
-    if addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
-        return Err(err(
-            "blocked_address",
-            format!("禁止访问本机、内网或链路本地地址：{host}"),
-        ));
-    }
-    Ok(addrs.first().copied())
+    resolve_safe_host(host, port, policy.allow_private_network).map_err(|error| match error {
+        HostResolveError::Blocked(message) => err("blocked_address", message),
+        HostResolveError::Resolve(message) => err("http_error", message),
+    })
 }
 
 /// Determine the effective grant mode for `host` across all manifest host

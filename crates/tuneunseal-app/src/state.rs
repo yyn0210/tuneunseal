@@ -1,8 +1,9 @@
 //! Pure UI state types, shortcut resolution and formatting helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::SyncSender;
+use tuneunseal_core::online::OnlineTrack;
 use tuneunseal_core::plugins::{
     FileGrant, GrantMode, PermissionRequest, PluginGrants, PluginManifest, UiConfigSchema,
 };
@@ -439,6 +440,23 @@ pub fn title_hash(title: &str) -> usize {
     hash as usize
 }
 
+/// Build a queue item for an online search track whose audio was cached at `path`.
+pub fn online_queue_item(
+    track: &OnlineTrack,
+    source_name: &str,
+    path: PathBuf,
+) -> tuneunseal_core::QueueItem {
+    tuneunseal_core::QueueItem {
+        id: format!("online:{}:{}", track.source_id, track.id),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        path,
+        duration_ms: track.duration_ms,
+        source_label: Some(source_name.to_string()),
+    }
+}
+
 // ------------------------------------------------------------------ volume / mute helpers
 
 /// Volume restored when unmuting from a zero-volume state.
@@ -522,6 +540,99 @@ pub fn mini_uses_compact_layout(window_height: f32, status_visible: bool) -> boo
 /// Minimum size for the full layout (normal and immersive lyrics views).
 pub const FULL_MIN_WIDTH: f32 = 1100.0;
 pub const FULL_MIN_HEIGHT: f32 = 700.0;
+
+/// Per-row download state for the current online search generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnlineDownloadState {
+    Downloading,
+    Downloaded(String),
+    Failed(String),
+}
+
+/// Compute how many selected keys still exist as playable rows in the current
+/// search. Selected keys hidden by the result filter stay selected, while keys
+/// left over from previews or previous searches are ignored for the count.
+pub fn online_selected_count(
+    selected: &BTreeSet<String>,
+    current_playable_keys: &[String],
+) -> usize {
+    current_playable_keys
+        .iter()
+        .filter(|key| selected.contains(*key))
+        .count()
+}
+
+/// Toggle one row's checkbox by its stable track key.
+pub fn toggle_online_track_selected(selected: &mut BTreeSet<String>, key: &str) {
+    if !selected.remove(key) {
+        selected.insert(key.to_string());
+    }
+}
+
+/// Toggle the select-all checkbox, acting only on the currently visible
+/// playable rows. Selections hidden by a filter are preserved.
+pub fn toggle_online_select_all(selected: &mut BTreeSet<String>, visible_playable_keys: &[String]) {
+    if visible_playable_keys.is_empty() {
+        return;
+    }
+    let all_selected = visible_playable_keys
+        .iter()
+        .all(|key| selected.contains(key));
+    if all_selected {
+        for key in visible_playable_keys {
+            selected.remove(key);
+        }
+    } else {
+        for key in visible_playable_keys {
+            selected.insert(key.clone());
+        }
+    }
+}
+
+/// Claim a download task for `track_key`. Returns `false` when the same track
+/// already has an in-flight download, so duplicate clicks never spawn another
+/// task (including across a filter change or a new search).
+pub fn begin_online_download_task(
+    in_flight: &mut BTreeSet<String>,
+    states: &mut BTreeMap<String, OnlineDownloadState>,
+    track_key: &str,
+) -> bool {
+    if !in_flight.insert(track_key.to_string()) {
+        return false;
+    }
+    states.insert(track_key.to_string(), OnlineDownloadState::Downloading);
+    true
+}
+
+/// Result of finishing a download task: always release the in-flight key, and
+/// update the inline row state only when the task belongs to the current
+/// search generation. Global status messages still report the file outcome.
+pub fn finish_online_download_task(
+    in_flight: &mut BTreeSet<String>,
+    states: &mut BTreeMap<String, OnlineDownloadState>,
+    current_search_id: u64,
+    task_search_id: u64,
+    track_key: &str,
+    result: &Result<PathBuf, String>,
+) -> OnlineDownloadState {
+    in_flight.remove(track_key);
+    let state = match result {
+        Ok(path) => {
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or("未知文件")
+                .to_string();
+            OnlineDownloadState::Downloaded(file_name)
+        }
+        Err(message) => OnlineDownloadState::Failed(message.clone()),
+    };
+    if task_search_id == current_search_id {
+        states.insert(track_key.to_string(), state.clone());
+    }
+    state
+}
 
 /// Window presentation mode owned by the application. Not persisted to settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -920,6 +1031,128 @@ mod tests {
         assert_eq!(resolve_shortcut("space", true, false, false, false), None);
         assert_eq!(resolve_shortcut("a", false, false, false, false), None);
         assert_eq!(resolve_shortcut("f", false, true, false, false), None);
+    }
+
+    #[test]
+    fn online_queue_item_keeps_metadata_and_source_label() {
+        let track = OnlineTrack {
+            source_id: "demo".into(),
+            id: "1001".into(),
+            title: "合成曲目".into(),
+            artist: "示例歌手".into(),
+            album: "示例专辑".into(),
+            duration_ms: 269_000,
+            format: "flac".into(),
+            size_bytes: 55_000_000,
+            cover_url: None,
+            stream_url: None,
+            playable: true,
+            hidden_reason: None,
+            plugin_data: None,
+        };
+        let item = online_queue_item(&track, "酷我", PathBuf::from("C:/cache/remote/demo/a.flac"));
+        assert_eq!(item.id, "online:demo:1001");
+        assert_eq!(item.title, "合成曲目");
+        assert_eq!(item.artist, "示例歌手");
+        assert_eq!(item.album, "示例专辑");
+        assert_eq!(item.duration_ms, 269_000);
+        assert_eq!(item.source_label.as_deref(), Some("酷我"));
+    }
+
+    #[test]
+    fn online_selection_survives_filter_but_select_all_uses_visible_rows() {
+        let mut selected = BTreeSet::new();
+        let all = vec![
+            "demo:1".to_string(),
+            "demo2:2".to_string(),
+            "qq:3".to_string(),
+        ];
+        toggle_online_track_selected(&mut selected, "demo2:2");
+        // The filtered view only exposes the last row; the hidden selection stays.
+        assert_eq!(online_selected_count(&selected, &all), 1);
+        assert_eq!(online_selected_count(&selected, &all[2..]), 0);
+
+        toggle_online_select_all(&mut selected, &all[1..]);
+        assert!(selected.contains("demo2:2"));
+        assert!(selected.contains("qq:3"));
+        assert!(!selected.contains("demo:1"));
+        assert_eq!(online_selected_count(&selected, &all), 2);
+
+        toggle_online_select_all(&mut selected, &all[1..]);
+        assert!(selected.is_empty());
+
+        toggle_online_select_all(&mut selected, &[]);
+        assert!(selected.is_empty());
+
+        // A new search clears the selection instead of reusing stale keys.
+        toggle_online_track_selected(&mut selected, "demo:1");
+        selected.clear();
+        assert_eq!(online_selected_count(&selected, &all), 0);
+    }
+
+    #[test]
+    fn download_task_deduplicates_and_stale_events_do_not_touch_new_search_rows() {
+        let mut in_flight = BTreeSet::new();
+        let mut states = BTreeMap::new();
+        assert!(begin_online_download_task(
+            &mut in_flight,
+            &mut states,
+            "demo:1"
+        ));
+        assert_eq!(
+            states.get("demo:1"),
+            Some(&OnlineDownloadState::Downloading)
+        );
+        assert!(!begin_online_download_task(
+            &mut in_flight,
+            &mut states,
+            "demo:1"
+        ));
+        assert_eq!(in_flight.len(), 1);
+
+        // New search: inline states and selection are cleared, the old task keeps running.
+        states.clear();
+        let ok = Ok(PathBuf::from("C:/downloads/合成曲目 - 示例歌手.flac"));
+        let state = finish_online_download_task(
+            &mut in_flight,
+            &mut states,
+            2,
+            1,
+            "demo:1",
+            &ok,
+        );
+        assert_eq!(
+            state,
+            OnlineDownloadState::Downloaded("合成曲目 - 示例歌手.flac".into())
+        );
+        assert!(in_flight.is_empty());
+        assert!(states.is_empty(), "stale event must not pollute new search");
+        assert!(begin_online_download_task(
+            &mut in_flight,
+            &mut states,
+            "demo:1"
+        ));
+
+        let failed: Result<PathBuf, String> = Err("下载失败：HTTP 500".into());
+        let state = finish_online_download_task(
+            &mut in_flight,
+            &mut states,
+            2,
+            2,
+            "demo:1",
+            &failed,
+        );
+        assert_eq!(
+            state,
+            OnlineDownloadState::Failed("下载失败：HTTP 500".into())
+        );
+        assert_eq!(
+            states.get("demo:1"),
+            Some(&OnlineDownloadState::Failed(
+                "下载失败：HTTP 500".into()
+            ))
+        );
+        assert!(in_flight.is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # TuneUnseal
 
-TuneUnseal 是一款使用 **Rust + GPUI 0.3 + Rodio 0.23** 构建的跨平台桌面音乐播放器。采用通用桌面音乐播放器的信息架构：左侧导航与歌单、顶部搜索与导航、底部播放控制栏、右侧队列/歌词/频谱抽屉，并提供窗口内迷你播放器与沉浸歌词页；同时提供本地曲库管理、均衡器/DSP 音效、实时频谱、系统托盘与全局媒体键、自动更新，以及面向本地扩展的 **通用插件宿主 v2**（声明式界面槽位、配置表单、权限管理、审计日志、插件 CLI 与 WASM 沙箱）。在线搜索仅作为可选插件能力提供**元数据检索**，公开应用不在线播放整曲、不下载整曲、不把在线数据写入磁盘；仓库不预置插件、不内置任何音源。
+TuneUnseal 是一款使用 **Rust + GPUI 0.3 + Rodio 0.23** 构建的跨平台桌面音乐播放器。采用通用桌面音乐播放器的信息架构：左侧导航与歌单、顶部搜索与导航、底部播放控制栏、右侧队列/歌词/频谱抽屉，并提供窗口内迷你播放器与沉浸歌词页；同时提供本地曲库管理、均衡器/DSP 音效、实时频谱、系统托盘与全局媒体键、自动更新，以及面向本地扩展的 **通用插件宿主 v2**（声明式界面槽位、配置表单、权限管理、审计日志、插件 CLI 与 WASM 沙箱）。在线搜索、在线播放与下载均由可选插件提供：仓库不预置插件、不内置任何音源。
 
 本应用**无账号体系、无遥测、不上传播放记录**，除用户主动触发的更新检查与已安装插件按其授权发起的请求外不进行任何网络通信。
 
@@ -28,7 +28,8 @@ TuneUnseal 是一款使用 **Rust + GPUI 0.3 + Rodio 0.23** 构建的跨平台�
 
 - **播放**：MP3、FLAC、WAV、OGG Vorbis、AAC（M4A/MP4）、AIFF、ALAC；播放/暂停、上一曲/下一曲、拖动进度、音量、静音；顺序播放 / 列表循环 / 单曲循环 / 随机播放；播放队列与曲目结束自动续播；倍速播放（0.5x/0.75x/1.0x/1.25x/1.5x/1.75x/2.0x，随设置持久化）；睡眠定时器（15/30/60 分钟倒计时暂停、播完当前曲目停止）；队列“下一首播放”、移除单项与清空；启动时恢复上次播放队列、当前曲目与进度（保持暂停）。
 - **本地曲库**：添加文件夹递归扫描（后台执行、自动去重），支持拖放本地音频文件/文件夹到主窗口导入（单文件入库、文件夹登记为曲库根目录），lofty 读取标题/歌手/专辑/时长/封面/内嵌歌词（兼容标记为 ISO-8859-1 但实际为 GBK 或 UTF-8 编码的中文标签，自动修正乱码），同名 `.lrc` 优先；发现音乐、本地音乐（歌曲/专辑/歌手）、最近播放、我喜欢、搜索、歌单（新建/重命名/添加/移除/删除、M3U/M3U8 导入导出）；普通音频可编辑标题/歌手/专辑/歌词并写回文件标签；JSON 持久化。加密/专有容器格式不在支持范围，扫描与导入时会被明确跳过或拒绝，绝不尝试解密。
-- **在线搜索（插件驱动，仅元数据）**：独立“在线搜索”页面聚合已安装且启用的 `online-search` 插件（显示插件清单名称）并发搜索，结果逐步显示并支持按歌名/歌手/专辑及字段前缀筛选；并行调用插件 `resolve` 补全直链/格式/大小（带总时间预算），无直链或仅试听片段默认隐藏并可切换查看；**公开应用不在线播放整曲、不下载整曲或封面、不向磁盘写入任何在线媒体缓存**。音源勾选与每源条数持久化到 `settings.json`（区分从未配置与主动全部取消勾选）；未安装可用插件时显示空状态并引导前往“插件管理”。
+- **在线搜索（插件驱动）**：独立“在线搜索”页面聚合已安装且启用的 `online-search` 插件（显示插件清单名称）并发搜索，结果逐步显示并支持按歌名/歌手/专辑及字段前缀筛选；并行调用插件 `resolve` 补全直链/格式/大小（带总时间预算），无直链或仅试听片段默认隐藏并可切换查看；双击或点击播放按钮获取音频并缓存到 `<cache>/remote/<source_id>/<hash>.<ext>` 后交给播放引擎；可播放行支持单曲下载与勾选批量下载到设置页配置的下载目录（含封面自动嵌入）。音源勾选与每源条数持久化到 `settings.json`（区分从未配置与主动全部取消勾选）；未安装可用插件时显示空状态并引导前往“插件管理”。
+- **下载目录与音乐下载**：设置页“下载”卡片显示实际生效的下载目录（默认系统下载目录下 `TuneUnseal`，无法获取时回落 `<data_dir>/downloads`），支持“选择目录…”（立即保存 `settings.json`）与“恢复默认”；`download_dir` 为空表示默认，非空必须是绝对路径。在线搜索可播放行提供“下载”按钮，勾选后“下载勾选”批量下载（后台最多 3 并发），文件名按 `<歌名> - <歌手>.<扩展名>` 清洗并自动编号不覆盖，先写入 `.tuneunseal-<随机>.part` 校验完整后原子发布；下载目录与缓存目录互不干扰，清空缓存不删除已下载文件。
 - **通用插件宿主 v2**：`.tupkg` 插件包（ZIP 根目录文件，含 `plugin.json` v2 清单与 WASM 入口）运行在 wasmtime 的 `wasm32-wasip1` 沙箱中（WASI 无预打开目录、无环境变量/参数、无网络套接字）；插件不能提供 HTML/JavaScript/WebView，界面由宿主按固定槽位 `sidebar` / `toolbar` / `settings.section` / `tools.page` 与 `ui.config` JSON Schema 子集（`string`/`number`/`boolean`/`enum`/`path`/`secret`）渲染；安装向导逐项确认网络主机与文件读写权限（允许 / 每次询问 / 拒绝；文件可授权具体目录），插件管理页可随时修改/撤销并立即生效；网络请求经宿主 `http_request` 逐跳校验主机白名单并阻断私有/回环地址；文件读写经宿主 `file_request` 按授权目录规范化校验并阻止 `..` 穿越与符号链接逃逸；secret 由宿主加密密钥库保存（AES-256-GCM），界面只写不读；所有权限与调用写入审计日志。插件可声明 `cli.commands`，宿主动态注册/分发 CLI 子命令（与内置命令冲突拒绝，公开 `--help` 隐藏内部命令，非交互场景未授权时提示前往「设置 → 插件管理」）。完整规范见 [`docs/plugin-spec.md`](docs/plugin-spec.md)。
 - **均衡器与 DSP**：10 段图形均衡器（31 Hz–16 kHz，±12 dB，0.5 dB 步进；7 个预设）与响度均衡（-12 dBFS 阈值、4:1 压缩、-1 dBFS 限幅）；播放中实时生效并持久化。
 - **实时频谱**：DSP 之后取样、2048 点 Hann 窗 FFT、32 个对数频段（30 Hz–16 kHz），右侧抽屉“频谱”标签以竖条实时渲染。
@@ -83,7 +84,7 @@ Cargo workspace 三个 crate：
 
 | Crate | 职责 |
 | --- | --- |
-| `crates/tuneunseal-core` | 领域模型（`model.rs`）、播放队列纯逻辑（`queue.rs`）、曲库扫描与单文件导入（`library.rs`：显式跳过/拒绝不支持的加密容器，绝不写盘缓存）、歌单/收藏/历史/搜索（`playlist.rs`）、M3U/M3U8 导入导出（`m3u.rs`）、普通音频标签写回（`tags.rs`）、LRC 歌词与偏移（`lyrics.rs`）、插件驱动的在线搜索（`online.rs` 与 `online/tests.rs`：发现已启用插件音源、并行调用插件 `search`/`resolve` 做元数据检索与直链探测，不落盘、不在线播放）、自动更新（`update.rs`）、插件宿主 v2（`plugins/`：`manifest.rs` v2 清单/槽位/配置 schema/CLI 声明校验、`package.rs` `.tupkg` 校验/原子安装/扫描/卸载与安装前清单预览、`runtime.rs` wasmtime 沙箱与 ABI、`http.rs` 受控 `http_request`（主机白名单、逐跳重定向、私有/回环地址阻断、授权与审计）、`files.rs` 受控 `file_request`（目录范围、规范化、符号链接与穿越防护、审计）、`config.rs` 非 secret 配置与 AES-256-GCM secret 密钥库、`permissions.rs` 授权存储与默认/最严格匹配、`audit.rs` 审计日志与轮转、`cli.rs` 插件 CLI 冲突检查/解析/调用参数与输出、`online_search.rs` `online-search` 契约校验）、JSON 持久化与损坏恢复（`store.rs`，含清理旧版本遗留缓存目录）。不依赖 GPUI/Rodio，可在无界面环境测试。 |
+| `crates/tuneunseal-core` | 领域模型（`model.rs`）、播放队列纯逻辑（`queue.rs`）、曲库扫描与单文件导入（`library.rs`：显式跳过/拒绝不支持的加密容器，绝不写盘缓存）、歌单/收藏/历史/搜索（`playlist.rs`）、M3U/M3U8 导入导出（`m3u.rs`）、普通音频标签写回（`tags.rs`）、LRC 歌词与偏移（`lyrics.rs`）、插件驱动的在线搜索与下载（`online.rs` 与 `online/tests.rs`：发现已启用插件音源、并行调用插件 `search`/`resolve`、筛选与直链探测、将可播音频缓存到 `remote/<source_id>/<hash>.<ext>` 并交给播放引擎）、下载落盘（`download.rs`：下载目录解析、文件名清洗与 Windows 保留名处理、唯一路径分配、`.part` 临时文件与原子发布、封面嵌入）、自动更新（`update.rs`）、插件宿主 v2（`plugins/`：`manifest.rs` v2 清单/槽位/配置 schema/CLI 声明校验、`package.rs` `.tupkg` 校验/原子安装/扫描/卸载与安装前清单预览、`runtime.rs` wasmtime 沙箱与 ABI、`http.rs` 受控 `http_request`（主机白名单、逐跳重定向、私有/回环地址阻断、授权与审计）、`files.rs` 受控 `file_request`（目录范围、规范化、符号链接与穿越防护、审计）、`config.rs` 非 secret 配置与 AES-256-GCM secret 密钥库、`permissions.rs` 授权存储与默认/最严格匹配、`audit.rs` 审计日志与轮转、`cli.rs` 插件 CLI 冲突检查/解析/调用参数与输出、`online_search.rs` `online-search` 契约校验）、JSON 持久化与损坏恢复（`store.rs`，含清理旧版本遗留缓存目录）。不依赖 GPUI/Rodio，可在无界面环境测试。 |
 | `crates/tuneunseal-player` | Rodio 0.23 播放引擎（`engine.rs`：生产 `RodioOutput` 与可测试 `EngineCore`/`AudioOutput` 抽象、倍速、睡眠定时、队列编辑、会话恢复）、解码器构造（`decode.rs`）、DSP（`dsp.rs`：10 段峰值 EQ、响度均衡、限幅、`DspSource`）、频谱（`spectrum.rs`：环形缓冲、Hann 窗、rustfft、32 频段映射）。 |
 | `crates/tuneunseal-app` | GPUI 0.3 界面（`app.rs` 根视图与控制器、`views/` 各页面、`widgets/text_input.rs` 支持输入法/选择的输入框、`widgets/text_area.rs` 多行歌词输入、`theme.rs` 设计令牌、`assets.rs` 内嵌图标）、CLI（`cli.rs`）、Windows 托盘/媒体键/窗口显隐（`platform/`）。 |
 
@@ -94,8 +95,8 @@ Cargo workspace 三个 crate：
 路径由 `directories` crate 按平台解析（设置页显示实际路径）：
 
 - 数据目录：`settings.json`、`library.json`、`playlists.json`、`favorites.json`、`history.json`、`session.json`（上次播放队列、当前下标与进度）、`lyric_offsets.json`（按曲目 ID 的歌词时间偏移）、`plugins/<plugin_id>/`（已安装插件包，含规范化 `plugin.json` 与入口 WASM）、`plugin-config/<plugin_id>.json`（非 secret 配置）与 `plugin-config/<plugin_id>.secrets`（secret 加密密钥库，AES-256-GCM）、`plugin-permissions.json`（网络主机与目录授权）、`plugin-audit.log`（权限与调用审计，JSON Lines，按大小轮转）。所有 JSON 采用临时文件 + 重命名原子写入；读取失败或内容损坏时把原文件重命名为 `<name>.corrupt`（必要时追加序号）并回退默认值。`settings.json` 的 `disabled_plugins` 记录被停用的插件 ID（缺省为空数组，兼容旧配置）。
-- 缓存目录：`covers/`（本地曲库封面缓存）与 `updates/`（更新包与 `.part` 临时文件）；设置页“清空缓存”清理 `updates/`（以及旧版本遗留的 `decrypted/`、`remote/` 目录），保留封面与全部用户数据。公开应用不在线播放整曲、不下载整曲，也不向磁盘写入任何在线媒体缓存。
-- 设置页“本地数据”区域显示实际数据目录与缓存目录，并提供“打开数据目录”与“清空本地数据并重置”（二次确认后清除设置、曲库索引、歌单、收藏、历史、会话、插件配置/授权、缓存等全部应用数据并回到首次启动状态；不会删除磁盘上的音乐文件）。详见 [`PRIVACY.md`](PRIVACY.md)。
+- 缓存目录：`remote/`（在线搜索插件播放音频缓存：`remote/<source_id>/<hash>.<ext>`，命中不重复下载）、`covers/`（本地曲库封面缓存）与 `updates/`（更新包与 `.part` 临时文件）；设置页“清空缓存”清理 `remote/`、`updates/` 与旧版本遗留的 `decrypted/`，保留封面、下载目录文件与全部用户数据。下载目录：默认系统下载目录下 `TuneUnseal`（无法获取时回落 `<data_dir>/downloads`），`settings.json` 的 `download_dir` 为空表示默认，非空必须是绝对路径；设置页“下载”卡片显示实际生效路径并提供“选择目录…”与“恢复默认”；“清空本地数据”保留 `<data_dir>/downloads` 中的已下载歌曲。
+- 设置页“本地数据”区域显示实际数据目录与缓存目录，并提供“打开数据目录”与“清空本地数据并重置”（二次确认后清除设置、曲库索引、歌单、收藏、历史、会话、插件配置/授权、缓存等全部应用数据并回到首次启动状态；不会删除磁盘上的音乐文件，并保留数据目录下 `downloads` 文件夹中的已下载歌曲）。详见 [`PRIVACY.md`](PRIVACY.md)。
 - 环境变量 `TUNEUNSEAL_DATA_DIR`（非空）可覆盖数据目录，缓存目录随之改为 `<TUNEUNSEAL_DATA_DIR>/cache`；便于测试隔离或便携使用，设置页显示实际使用的路径。
 
 ## 构建与运行
@@ -135,7 +136,7 @@ Windows **release** 产物 `target\release\tuneunseal.exe` 使用 Windows GUI �
 
 仓库提供 Windows / Linux / macOS 三平台安装包生成脚本与 GitHub Actions 工作流，完整说明见 [`docs/packaging.md`](docs/packaging.md)，发布前检查清单见 [`docs/release-checklist.md`](docs/release-checklist.md)。三平台安装包均随包附带根目录 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md`、`PRIVACY.md`、`TERMS.md`、`COPYRIGHT.md`、`TAKEDOWN.md`、`SECURITY.md` 以及 CycloneDX SBOM（`tuneunseal-sbom-<version>.cdx.json`），并在 CI 通过必需合规文件检查、`verify-*` 随包内容断言、`python tools/generate_third_party_notices.py --check`、`cargo-deny` 许可证策略与合规扫描。
 
-- **版本来源**：所有打包版本号取自根 `Cargo.toml` 的 `[workspace.package].version`（当前 `0.6.0`，支持 `x.y.z` 与 semver 预发布 `x.y.z-<prerelease>`）；脚本启动时校验 `crates/tuneunseal-core/src/model.rs`（`APP_VERSION`/`APP_USER_AGENT`）、`crates/tuneunseal-app/src/cli.rs`（`HELP_TEXT`）、`crates/tuneunseal-app/tests/cli_tests.rs`、`Cargo.lock` 中 workspace 包版本（打包用 `--locked`，修改版本后需运行 `cargo update --workspace --offline` 同步）与 release 二进制 `tuneunseal --version`，不一致时输出中文错误并以非 0 退出。发布新版本时需同时修改这些位置。
+- **版本来源**：所有打包版本号取自根 `Cargo.toml` 的 `[workspace.package].version`（当前 `0.6.1`，支持 `x.y.z` 与 semver 预发布 `x.y.z-<prerelease>`）；脚本启动时校验 `crates/tuneunseal-core/src/model.rs`（`APP_VERSION`/`APP_USER_AGENT`）、`crates/tuneunseal-app/src/cli.rs`（`HELP_TEXT`）、`crates/tuneunseal-app/tests/cli_tests.rs`、`Cargo.lock` 中 workspace 包版本（打包用 `--locked`，修改版本后需运行 `cargo update --workspace --offline` 同步）与 release 二进制 `tuneunseal --version`，不一致时输出中文错误并以非 0 退出。发布新版本时需同时修改这些位置。
 - **共享资源**：`packaging/assets/` 中图标由现有 `crates/tuneunseal-app/assets/tray.ico` 的最大 32×32 帧转换生成（多尺寸 `.ico`、`.icns`、hicolor PNG 16–256），可用 `packaging/assets/generate-icons.py` 复现（说明见 `packaging/assets/README.md`），保持 `TuneUnseal` 名称与现有品牌视觉；另有 `packaging/linux/tuneunseal.desktop`、`packaging/macos/Info.plist` 模板与 `packaging/windows/tuneunseal.iss`。
 - **产物目录与命名**（`dist/` 已忽略，不提交二进制）：
   - Windows：`TuneUnseal-<version>-Setup.exe`
@@ -155,8 +156,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File packaging\verify-windows.ps1
 安装包按用户安装到 `%LOCALAPPDATA%\Programs\TuneUnseal`（无需管理员/UAC），创建开始菜单快捷方式、可选桌面快捷方式、卸载程序与“应用和功能”条目；`build-windows.ps1` 在打包前校验 release 二进制的 PE 子系统为 `2`（Windows GUI），`verify-windows.ps1` 也会校验 `target\release\tuneunseal.exe`（存在时）与安装后的 `tuneunseal.exe` 均为 `Subsystem=2`，防回归为控制台子系统；版本校验通过管道捕获 `--version 2>&1` 输出，兼容 GUI 子系统进程。`verify-windows.ps1` 会校验安装包 `ProductVersion`/`FileVersion`：稳定版等于 workspace 版本，预发布版为数值核心版本（如 `0.2.0`）。卸载清理安装目录、快捷方式与卸载注册项，不删除 `%LOCALAPPDATA%\TuneUnseal\TuneUnseal\data`（设置/曲库）、`%LOCALAPPDATA%\TuneUnseal\TuneUnseal\cache`（封面/更新缓存）。手工静默验证：
 
 ```powershell
-Start-Process .\dist\TuneUnseal-0.6.0-Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=desktopicon' -Wait
-& "$env:LOCALAPPDATA\Programs\TuneUnseal\tuneunseal.exe" --version   # tuneunseal 0.6.0
+Start-Process .\dist\TuneUnseal-0.6.1-Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=desktopicon' -Wait
+& "$env:LOCALAPPDATA\Programs\TuneUnseal\tuneunseal.exe" --version   # tuneunseal 0.6.1
 & "$env:LOCALAPPDATA\Programs\TuneUnseal\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
@@ -170,7 +171,7 @@ Start-Process .\dist\TuneUnseal-0.6.0-Setup.exe -ArgumentList '/VERYSILENT','/SU
 ./packaging/build-linux.sh
 ./packaging/verify-linux.sh                   # 结构、dpkg-deb、ldd、desktop-file-validate 与解包运行
 sudo ./packaging/verify-linux.sh --install    # 额外实际安装 .deb、执行 tuneunseal --version 后移除
-sudo apt-get install -y ./dist/TuneUnseal-0.6.0-linux-x86_64.deb
+sudo apt-get install -y ./dist/TuneUnseal-0.6.1-linux-x86_64.deb
 ```
 
 `.deb` 安装 `/usr/bin/tuneunseal`、`/usr/share/applications/tuneunseal.desktop`、hicolor 主题图标（16–256）与文档（`README.md`、`LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md`、`PRIVACY.md`、`TERMS.md`、`COPYRIGHT.md`、`TAKEDOWN.md`、`SECURITY.md`、`tuneunseal-sbom-<version>.cdx.json`、`copyright`）；`.tar.gz` 顶层为 `TuneUnseal-<version>/`，包含可执行 `tuneunseal`、README、上述全部合规文件与 SBOM、`.desktop` 与图标。`.desktop` 设置 `Exec=tuneunseal %U`、`Icon=tuneunseal`、`Categories=AudioVideo;Audio;Player;`、`StartupWMClass=tuneunseal`；应用在 `WindowOptions` 中设置 `app_id = "tuneunseal"`，对应 X11 `WM_CLASS` 与 Wayland app_id。`.deb` 的 `Version` 字段使用 Debian 形式版本：稳定版与 workspace 版本一致；预发布版将 `-<prerelease>` 映射为 `~<prerelease>`（如 `0.2.0-beta.1` → `0.2.0~beta.1`），保证 `dpkg` 排序正确，文件名与 `tuneunseal --version` 仍为完整版本。`.deb` 的 `Depends` 仅来自直接链接库，GPUI 运行时通过 dlopen 使用的 Wayland/Vulkan/fontconfig/freetype 等运行库未列入 `Depends`（桌面发行版通常已预装，精简环境可手动安装 `libwayland-client0`、`libvulkan1`、`libfontconfig1`、`libfreetype6` 等，详见 `docs/packaging.md`）。CI 在 `ubuntu-22.04` 上执行安装与 CLI 校验，不做完整桌面 GUI 交互测试。
@@ -206,8 +207,8 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 2. **打 tag 并推送（仅构建校验）**：tag 必须严格等于 `v<workspace Cargo.toml 版本>`：
 
    ```bash
-   git tag v0.6.0
-   git push origin v0.6.0
+   git tag v0.6.1
+   git push origin v0.6.1
    ```
 
    推送 tag 只触发三平台构建、校验、SBOM 与合规扫描，不会发布 Release。若 tag 与版本不一致（例如 tag 为 `v0.2.1` 而版本仍为 `0.2.0`），`preflight` 会失败并输出中文错误，不会产出名称与内容不符的资产。
@@ -220,7 +221,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
    shasum -a 256 -c SHA256SUMS.txt    # macOS
    ```
 
-   Windows 可用 `Get-FileHash .\TuneUnseal-0.6.0-Setup.exe -Algorithm SHA256` 与 `SHA256SUMS.txt` 中对应摘要比对。
+   Windows 可用 `Get-FileHash .\TuneUnseal-0.6.1-Setup.exe -Algorithm SHA256` 与 `SHA256SUMS.txt` 中对应摘要比对。
 6. **预发布**：tag 为 semver 预发布（如 `v0.2.0-beta.1`）时 Release 自动标记为 `prerelease=true` 且 `make_latest=false`，不会占用正式最新版本；Windows 安装包 `ProductVersion`/`FileVersion` 版本资源（数值核心版本如 `0.2.0`）、macOS `CFBundleShortVersionString`/`CFBundleVersion` 与 Debian `Version` 字段按上文规则映射为数值/兼容形式，安装包文件名、显示版本与 `tuneunseal --version` 仍保留完整版本。
 7. **幂等与失败重跑**：同一 tag 重跑/补传会经 GraphQL 找回已有 Release（含 draft，空标题也不会错位）并复用，不产生重复 Release，标题会被刷新为 `TuneUnseal v<version>`。**draft 重跑**会重新上传全部资产（草稿未公开，`--clobber` 失败最多导致草稿缺资产，重跑可恢复）并复核后发布。**已发布 Release 重跑绝不使用 `--clobber`**：先分页列出并拒绝非预期残留资产（如遗留旧 dmg、`staging-*`/`backup-*`），再下载比较现有资产，未变化的不重传；变化/缺失资产先以含 run id、attempt 和随机后缀的唯一 `staging-*` 名称上传并下载校验，再通过资产改名把旧资产标为 `backup-*`、把新资产切为正式名称，全部复核通过后才删除旧备份；上传、改名或最终复核失败会自动删除本次新资产并把旧资产改回原名（改名/删除响应丢失会查询远端确认，回滚按 `backup-<token>-*` 对账，清理失败会如实提示残留 `staging-*`），原有资产字节与名称保持不变。已发布 Release 重跑不传 `make_latest`，避免重跑旧 tag 把仓库 latest 指针移回旧版本。Actions 运行失败后可在该运行页面选择“Re-run all jobs”，或在匹配 tag 上手动触发 `workflow_dispatch` 并设置 `publish=true`。
 8. **权限与安全**：顶层 `permissions: contents: read`，仅 `publish` job 为 `contents: write` 并绑定 `release` environment 人工审批，使用内置 `GITHUB_TOKEN`，不新增 secret，日志不打印 token；`publish` job 仅在 `workflow_dispatch`、`publish=true`、ref 为匹配 tag 且仓库为 `yyn0210/tuneunseal` 时运行，推送 tag 永远不会进入发布 job。
@@ -247,11 +248,11 @@ MP3、FLAC、WAV、OGG Vorbis、M4A/MP4（AAC）、AAC、AIFF、ALAC（m4a 容�
 - **安装向导与权限管理**：安装前展示能力、声明网络主机与文件读写权限并逐项选择“允许 / 每次询问 / 拒绝”（文件权限可授权具体目录）；插件管理页可随时修改/撤销授权并立即生效。默认网络为允许、清单声明的文件读写为每次询问、未声明的文件访问为拒绝。
 - **网络与文件边界**：`http_request` 仅允许授权主机，逐跳校验重定向，并阻断私有/回环地址；`file_request` 按授权目录规范化路径，拒绝 `..`、NUL 与符号链接逃逸，原始内容上限 16 MiB。每次权限检查与调用写入 `plugin-audit.log`（JSON Lines，2 MiB 轮转）。
 - **插件 CLI**：清单可声明 `cli.commands`，宿主动态注册并分发到 `tuneunseal <command>`；与内置命令或其他插件冲突在安装时拒绝；敏感/内部命令在公开 `--help` 中隐藏；非交互场景未授权时返回可读错误并提示前往「设置 → 插件管理」。
-- **在线搜索能力**：插件可声明 `online-search` 能力，宿主在“在线搜索”页聚合并发调用其 `search`/`resolve` 做**元数据检索**。公开应用不在线播放整曲、不下载整曲或封面、不向磁盘写入在线媒体缓存；未安装可用插件时显示空状态并引导前往“插件管理”。
+- **在线搜索能力**：插件可声明 `online-search` 能力，宿主在“在线搜索”页聚合并发调用其 `search`/`resolve` 获取元数据与直链，并负责将可播音频缓存到 `remote/`、交给播放引擎或按用户操作下载到下载目录（自动嵌入封面）；未安装可用插件时显示空状态并引导前往“插件管理”。
 
 插件包格式、`plugin.json` v2 清单、WASM 宿主 ABI、配置/权限/文件/网络/CLI 宿主契约与 `online-search` 契约见 [`docs/plugin-spec.md`](docs/plugin-spec.md)；无害示例插件见 [`docs/examples/plugins/hello-plugin/`](docs/examples/plugins/hello-plugin/)。
 
-## 在线搜索（插件驱动，仅元数据）
+## 在线搜索（插件驱动）
 
 左侧栏提供独立“在线搜索”入口（图标 `online-search`）。顶部全局搜索仍只过滤本地曲库，不污染本地搜索状态；在线搜索使用独立关键词输入框、筛选框与结果状态。
 
@@ -261,8 +262,12 @@ MP3、FLAC、WAV、OGG Vorbis、M4A/MP4（AAC）、AAC、AIFF、ALAC（m4a 容�
 - **搜索校验**：空关键词提示“请输入关键词”，无可用插件提示前往“插件管理”，可用插件但未勾选任何音源提示“至少勾选一个音源”，均不发起任何请求；搜索进行中忽略重复点击；每次搜索带递增 `search_id`，旧请求结果不会覆盖新搜索。
 - **两阶段并发**：阶段 A 每个选中插件音源一个后台线程并发调用插件 `search`（经 `build_search_params` / `parse_search_response`），某音源返回即通过 `OnlineSearchEvent::SourceFinished` 追加到界面预览；插件显式返回 `playable=false` 或 `hidden_reason` 的行保持隐藏且不再探测。全部返回后进入阶段 B，对未被显式隐藏且缺少格式/大小的行以最多 12 路并行、轮转分片调用插件 `resolve`（经 `build_resolve_params` / `parse_resolve_response`），带共享总时间预算（默认 15 s）：所有 worker 共用一个绝对截止时刻，每次调用按剩余预算计算超时，预算耗尽立即停止后续探测；返回的有效 `stream_url` 与通过 128 KiB–100 MiB、非试听片段校验的 `size_bytes` 用于回填格式、大小与封面。
 - **错误隔离与超时**：单源超时、插件错误信封、网络错误、响应格式不符、校验失败或执行 trap 只影响该音源，页面列出“来源名：可读中文错误”，其他音源照常展示；全部失败显示“全部音源搜索失败”。默认超时：搜索 20 s、单行探测 6 s、探测总预算 15 s、直链解析 15 s。插件 `http_request` 受主机白名单、私有地址阻断与响应大小限制。
-- **结果筛选与隐藏**：结果列：歌曲、歌手、专辑、时长、格式、大小、来源；缺失的时长/格式/大小显示 `—`，缺失歌手/专辑显示“未知歌手/未知专辑”，跨源同一首歌不去重、以“来源”列（插件名称）区分。默认仅显示完整可播曲目；无格式/大小（无可用直链）或 `trial_clip`（时长 ≥60 s 且体积低于阈值：mp3 等 5.5 KB/s、flac/wav/ape 20 KB/s）的条目默认隐藏，页面显示“已隐藏 N 首（未找到直链 X / 仅试听 Y）”，打开“显示不可播放”可查看条目与原因。筛选框输入即过滤（不发请求）：按歌名/歌手/专辑大小写不敏感匹配，空格（含全角空格）分隔多关键词为 AND，支持 `歌名:` / `歌手:` / `专辑:`（及 `title:` / `artist:` / `album:`，中英文冒号均可）；“清除筛选”恢复全量；筛选只影响显示，不改变结果与操作状态。
-- **范围外**：**公开应用不在线播放整曲、不下载整曲或封面、不向磁盘写入在线媒体缓存，不提供下载目录设置**；不提供账号登录/云同步。插件行为与其访问的第三方接口由插件自身及用户配置决定，插件错误或上游接口变更会使对应音源失败、无直链或仅返回试听片段（这些条目会被隐藏而非冒充完整歌曲）。
+- **结果筛选与隐藏**：结果列：勾选、播放、歌曲、歌手、专辑、时长、格式、大小、来源、下载；缺失的时长/格式/大小显示 `—`，缺失歌手/专辑显示“未知歌手/未知专辑”，跨源同一首歌不去重、以“来源”列（插件名称）区分。默认仅显示完整可播曲目；无格式/大小（无可用直链）或 `trial_clip`（时长 ≥60 s 且体积低于阈值：mp3 等 5.5 KB/s、flac/wav/ape 20 KB/s）的条目默认隐藏，页面显示“已隐藏 N 首（未找到直链 X / 仅试听 Y）”，打开“显示不可播放”可查看条目与原因。筛选框输入即过滤（不发请求）：按歌名/歌手/专辑大小写不敏感匹配，空格（含全角空格）分隔多关键词为 AND，支持 `歌名:` / `歌手:` / `专辑:`（及 `title:` / `artist:` / `album:`，中英文冒号均可）；“清除筛选”恢复全量；筛选只影响显示，不改变结果与操作状态。
+- **播放与缓存**：点击行内播放按钮或双击可播行发起播放（单曲队列）；获取期间行内显示“获取音频中…”，状态条提示。对插件音源调用 `resolve` 获取直链并校验，失败或无有效地址时回退已有合法 `stream_url`，解析得到的格式/大小/封面传播到下载。音频由宿主写入 `<cache>/remote/<source_id>/<hash>.<ext>`（`hash` 只由音源 id 与曲目 id 计算，再次播放同一曲命中缓存不再发网络请求），下载前先按响应 `Content-Length` 预检 100 MiB 上限；音频过短（<32 KiB，可能是提示音）或下载失败时删除临时/目标文件并显示可读错误，应用不崩溃。`OnlineTrack.plugin_data` 为插件不透明 JSON（`#[serde(default)]` 兼容旧数据），沿搜索 → 队列 → 播放 → 下载 → 封面嵌入链路透传并回传 `resolve`。播放栏与队列保留标题、歌手、专辑与来源标签（插件名称）。不提供“播放全部”/自动连播结果列表；播放缓存与用户下载目录互不干扰，下载成功不删除 `remote/` 缓存。
+- **下载目录设置**：设置页“下载”卡片位于“缓存”之前，显示实际生效的完整路径与状态提示（默认时为“使用默认下载目录”，自定义时为“自定义”）。“选择目录…”打开系统目录选择框（初始目录为当前生效目录），选择成功后立即保存 `settings.json` 并提示“下载目录已更新”，取消不修改；“恢复默认”清空 `download_dir` 并保存（已是默认时禁用）。保存失败提示可读错误并保持原设置。在线搜索页工具行同时显示当前下载目录。
+- **单曲与批量下载**：结果表新增勾选列（24px）与“下载”操作列（34px），仅可播放行显示“下载”按钮并允许勾选；表头全选/取消全选只作用于当前筛选后可见的可播放行，工具行显示“已选 N 首”与“下载勾选”（未选可播歌曲时禁用）。单曲下载与批量下载均在后台线程执行，每次批量建立独立队列、最多 3 个并发；同一首歌已有进行中任务时再次触发被忽略。成功状态条显示“已下载：<文件名>”，失败在行内与状态条显示可读中文错误且不中断批量队列；旧搜索的完成事件只更新全局状态，不写入新搜索结果的行内状态。
+- **临时文件与失败清理**：下载目录不存在时递归创建；先在同一目录写入 `.tuneunseal-<随机>.part`（不使用最终音频扩展名），完整校验（HTTP 2xx、`Content-Length` 一致、≤100 MiB、≥32 KiB、拒绝非音频 `Content-Type`）后再发布；非 2xx、网络错误、超限、短音频、无法确定扩展名、写入或发布失败都会删除临时文件及未完成目标文件，不残留 `.part` 或伪装完整的文件。硬链接或独占复制发布不覆盖已有文件，同名自动追加 ` (1)`、` (2)`；下载歌曲时尽力解析并内嵌专辑封面，失败仅给出 `cover_warning` 提示，不阻塞下载。
+- **范围**：本期下载入口仅位于在线搜索页的可播放结果；不提供独立下载管理窗口、下载历史持久化、断点续传/取消队列、歌词下载、独立封面下载入口、音频转码与账号登录/云同步。插件行为与其访问的第三方接口由插件自身及用户配置决定，插件错误或上游接口变更会使对应音源失败、无直链或仅返回试听片段（这些条目会被隐藏而非冒充完整歌曲）。
 
 ## 播放控制增强（倍速、睡眠定时、会话恢复与队列操作）
 
@@ -361,9 +366,9 @@ cargo test --workspace
 
 覆盖内容（各 crate 内测试与集成测试）：
 
-- `tuneunseal-core`：曲库扫描与元数据回退（已知加密容器显式跳过且不触碰源文件）、单文件导入去重与刷新保留、LRC 解析/高亮/时间偏移、歌单（含重命名）/收藏/历史/搜索、M3U/M3U8 解析与导入准备/导出格式/原子写入、普通音频标签写回与同名 `.lrc` 同步（失败不修改原文件、加密拒绝）、会话与歌词偏移持久化/损坏恢复、设置（含倍速回退与在线搜索音源勾选/条数/全部取消勾选）与损坏恢复、清空缓存、更新清单校验/检查/下载校验、HTTPS 强制与旧默认端点拒绝、Ed25519 清单验签（篡改/缺失签名/未知密钥拒绝）、降级拒绝、默认不发起更新请求、下载后大小与 SHA-256 校验、安装前大小/哈希/安装包签名校验与用户确认及过渡策略（未签名安装包拒绝）、清空全部本地数据、示例清单校验；插件驱动在线搜索（本地 WAT 测试插件与 `MockServer` 覆盖：插件音源发现/停用过滤/排序、双插件并聚合与 `SourceFinished` 增量事件、`plugin_data` 透传与旧 JSON 兼容、单源失败/超时/格式错误隔离、显式隐藏行不探测、阶段 B 并行探测与总预算、`resolve` 回退与大小校验）、筛选纯函数、试听片段识别、条数钳位；插件宿主 v2（清单/槽位/配置 schema/CLI 冲突校验、安装预览与原子安装、WASM 沙箱与超时/内存/输出限制、`http_request` 主机白名单/重定向/私有地址阻断、`file_request` 目录范围/路径规范化/穿越与符号链接防护、授权存储与默认/最严格匹配、AES-256-GCM secret 密钥库与损坏恢复、审计日志与轮转、插件 CLI 参数解析/隐藏命令/非交互错误提示）。
+- `tuneunseal-core`：曲库扫描与元数据回退（已知加密容器显式跳过且不触碰源文件）、单文件导入去重与刷新保留、LRC 解析/高亮/时间偏移、歌单（含重命名）/收藏/历史/搜索、M3U/M3U8 解析与导入准备/导出格式/原子写入、普通音频标签写回与同名 `.lrc` 同步（失败不修改原文件、加密拒绝）、会话与歌词偏移持久化/损坏恢复、设置（含倍速回退与在线搜索音源勾选/条数/全部取消勾选）与损坏恢复、清空缓存、更新清单校验/检查/下载校验、HTTPS 强制与旧默认端点拒绝、Ed25519 清单验签（篡改/缺失签名/未知密钥拒绝）、降级拒绝、默认不发起更新请求、下载后大小与 SHA-256 校验、安装前大小/哈希/安装包签名校验与用户确认及过渡策略（未签名安装包拒绝）、清空全部本地数据、示例清单校验；插件驱动在线搜索（本地 WAT 测试插件与 `MockServer` 覆盖：插件音源发现/停用过滤/排序、双插件并聚合与 `SourceFinished` 增量事件、`plugin_data` 透传与旧 JSON 兼容、单源失败/超时/格式错误隔离、显式隐藏行不探测、阶段 B 并行探测与总预算、`resolve` 回退与大小校验、缓存取链路径与超短音频清理、下载落盘与封面嵌入/失败清理）、筛选纯函数、试听片段识别、条数钳位；下载（`download.rs`：默认/自定义下载目录解析与回落、旧 `settings.json` 兼容与相对/非法路径回落、文件名清洗/Windows 保留名/长度限制、扩展名推断、原子发布与不覆盖编号、并发下载去重、短音频/超限/HTTP 错误/未知扩展名清理临时文件、清空缓存保留已下载文件）；插件宿主 v2（清单/槽位/配置 schema/CLI 冲突校验、安装预览与原子安装、WASM 沙箱与超时/内存/输出限制、`http_request` 主机白名单/重定向/私有地址阻断、`file_request` 目录范围/路径规范化/穿越与符号链接防护、授权存储与默认/最严格匹配、AES-256-GCM secret 密钥库与损坏恢复、审计日志与轮转、插件 CLI 参数解析/隐藏命令/非交互错误提示）。
 - `tuneunseal-player`：合成测试音频（脚本生成正弦波 MP3/FLAC/WAV/OGG/M4A，非真实录音）解码出非空样本、引擎核心的播放/暂停/切歌/跳转/音量/静音/模式/自动续播/错误处理、倍速与非法值回退、睡眠倒计时到期暂停/播完当前曲目停止/手动切歌与清空队列交互、队列下一首播放/移除/清空、会话恢复与从保存进度续播（使用可注入 `FakeOutput` 与可注入时刻，无需音频设备）、DSP 旁路位级一致、频段增益响应、预设、响度均衡与限幅、频谱正弦频段映射与静音/样本不足。
-- `tuneunseal-app`：CLI 参数解析与真实子进程集成（`--help`/`--version`/未知命令与参数退出码、插件 CLI 动态分发与隐藏命令）、快捷键解析、托盘菜单与媒体键映射、倍速/歌词偏移/睡眠定时文案格式化辅助函数、标题栏按钮布局/最大化还原/平台策略与关闭到托盘决策纯函数、迷你播放器/沉浸歌词模式状态机（进入/退出/互斥与窗口尺寸与位置/最大化/视图/抽屉恢复）、按形态生效的最小窗口尺寸钳制、歌词跳转目标偏移换算、沉浸歌词行强调/字号与居中滚动偏移辅助函数、在线队列项元数据/来源标签构造、输入框/多行文本框 IME 光标范围回退与空内容/多字节/换行边界。
+- `tuneunseal-app`：CLI 参数解析与真实子进程集成（`--help`/`--version`/未知命令与参数退出码、插件 CLI 动态分发与隐藏命令）、快捷键解析、托盘菜单与媒体键映射、倍速/歌词偏移/睡眠定时文案格式化辅助函数、标题栏按钮布局/最大化还原/平台策略与关闭到托盘决策纯函数、迷你播放器/沉浸歌词模式状态机（进入/退出/互斥与窗口尺寸与位置/最大化/视图/抽屉恢复）、按形态生效的最小窗口尺寸钳制、歌词跳转目标偏移换算、沉浸歌词行强调/字号与居中滚动偏移辅助函数、在线队列项元数据/来源标签构造、在线搜索勾选/全选（筛选保留、新搜索清空）与下载任务去重/过期事件隔离纯逻辑、在线播放/下载集成链路（WAT 测试插件 `resolve` → 宿主缓存到 `remote/` → 真实解码器 → `EngineCore`/`FakeOutput` 播放；下载到临时下载目录后解码校验，并覆盖未安装插件的可读中文错误）、输入框/多行文本框 IME 光标范围回退与空内容/多字节/换行边界。
 
 测试使用临时目录、本地模拟 HTTP 服务、仓库音频夹具的临时副本与合成样本，不依赖外网或真实用户目录；播放引擎测试不依赖真实音频输出设备。
 
@@ -372,7 +377,7 @@ cargo test --workspace
 - 系统托盘与媒体键仅在 Windows 实现并验证；macOS/Linux 为占位实现。
 - 自建标题栏在 Windows 完成运行验证；macOS 保留原生红黄绿交通灯、Linux 客户端装饰（窗口菜单、边缘缩放）仅按 GPUI 平台能力实现并保持源码可编译，未在 macOS/Linux 实测；Linux 无合成器或服务端不支持客户端装饰时回退系统装饰，由系统提供窗口边框与控制按钮。
 - 加密/专有容器格式（如 `.ncm`、`.qmc*`、`.mflac*`、`.mgg*`、`.kgm*`、`.vpr`、`.kwm`、`.mg3d` 等）不在支持范围，导入时仅按扩展名识别并跳过/拒绝，绝不尝试解密或写盘缓存。
-- 公开应用不内置任何音源插件，不提供在线播放整曲、整曲下载、封面嵌入下载、下载目录设置或第三方协议适配；在线搜索仅展示已安装插件返回的元数据与直链探测结果，未安装可用插件时为空状态。
+- 公开应用不内置任何音源插件或第三方协议适配；在线搜索、在线播放与下载仅使用已安装且启用的 `online-search` 插件，未安装可用插件时为空状态。插件返回的 `stream_url`/`cover_url` 与插件 `http_request` 同样执行私网安全策略：拒绝 `localhost`、回环、私网、链路本地、未指定、多播等地址，域名在连接前解析并校验全部结果且固定公网地址防 DNS 重绑定，每次重定向逐跳复检（本地 MockServer 测试显式开启 `OnlineConfig.allow_private_network`）。插件返回的直链若受平台限制、失效或仅返回试听片段，对应操作会失败并显示可读中文错误或被隐藏，宿主不内置任何绕过手段。
 - 插件界面仅支持清单声明的固定槽位与 JSON Schema 子集配置表单，不支持插件提供的 HTML/JavaScript/WebView；插件 CLI 命令与内置命令或其他插件冲突时拒绝安装。
 - 自动更新无默认地址，需要自行部署 HTTPS 更新清单并用发布私钥签名；仓库提供三平台打包脚本与 CI（见[安装包构建与分发](#安装包构建与分发)），发布需手动触发并人工审批（禁止 tag 自动发布），但当前未配置 Windows Authenticode 与 macOS Developer ID/公证凭证（脚本输出明确阻塞信息，过渡版本关闭自动安装更新），也不包含自动更新清单发布、差分更新、回滚或后台常驻更新服务。
 - 迷你播放器与沉浸歌词页不持久化到设置，重启后回到完整布局；窗口位置 (x/y) 恢复仅 Windows 实现并实测，macOS/Linux 只恢复尺寸与最大化（使用同一套源码的尺寸/最大化逻辑，未实测）；Linux/macOS 上按形态最小尺寸钳制与窗口还原行为以 GPUI 平台能力为准。

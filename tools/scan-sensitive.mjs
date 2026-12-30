@@ -62,7 +62,7 @@ const RULES = [
   },
   {
     id: 'legacy-protocol',
-    re: /GATEWAY_[A-Z]|MIGU_[A-Z]|X-Qing-|QINGMUSIC_|LEGACY_SOURCE_ORDER|embed_cover_in_file|haitangw|qingmusic|qingting/i,
+    re: /GATEWAY_[A-Z]|MIGU_[A-Z]|X-Qing-|QINGMUSIC_|LEGACY_SOURCE_ORDER|haitangw|qingmusic|qingting/i,
   },
   {
     id: 'platform-brand',
@@ -71,7 +71,7 @@ const RULES = [
     re: /kuwo|kugou(?!-crypto)|netease|yinyueku|qishui|migu(?:[_./]|音乐|\b)|jadeite\.migu|music\.163\.com|QQ\s*音乐|网易云音乐|酷我音乐|酷狗音乐|咪咕音乐|青听音乐|喜马拉雅/i,
   },
   { id: 'private-plugin', re: /decrypt-tool/i },
-  { id: 'removed-download-api', re: /download_dir|download_cover|download_track\b/i },
+  { id: 'removed-download-api', re: /download_cover|download_track\b/i },
   {
     id: 'custom-source',
     // `SourceKind` must not match unrelated symbols such as GPUI/Wayland's

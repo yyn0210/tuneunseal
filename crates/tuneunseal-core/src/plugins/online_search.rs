@@ -149,6 +149,17 @@ pub fn parse_search_response(
     plugin_id: &str,
     limit: u32,
 ) -> Result<Vec<PluginTrack>, CoreError> {
+    parse_search_response_with_policy(value, plugin_id, limit, false)
+}
+
+/// Like [`parse_search_response`], but lets callers enable the test-only
+/// local mock server escape hatch for `stream_url`/`cover_url` hosts.
+pub(crate) fn parse_search_response_with_policy(
+    value: &Value,
+    plugin_id: &str,
+    limit: u32,
+    allow_private_network: bool,
+) -> Result<Vec<PluginTrack>, CoreError> {
     let Some(obj) = value.as_object() else {
         return Err(CoreError::InvalidInput(
             "search 响应必须是 JSON 对象".into(),
@@ -176,7 +187,7 @@ pub fn parse_search_response(
         let mut track: PluginTrack = serde_json::from_value(item.clone()).map_err(|e| {
             CoreError::InvalidInput(format!("第 {} 条曲目格式无效：{e}", index + 1))
         })?;
-        validate_track(&mut track, plugin_id)
+        validate_track_with_policy(&mut track, plugin_id, allow_private_network)
             .map_err(|e| CoreError::InvalidInput(format!("第 {} 条曲目无效：{e}", index + 1)))?;
         tracks.push(track);
     }
@@ -185,6 +196,14 @@ pub fn parse_search_response(
 
 /// Validate one track and overwrite `source_id` with the host-provided plugin id.
 pub fn validate_track(track: &mut PluginTrack, plugin_id: &str) -> Result<(), CoreError> {
+    validate_track_with_policy(track, plugin_id, false)
+}
+
+fn validate_track_with_policy(
+    track: &mut PluginTrack,
+    plugin_id: &str,
+    allow_private_network: bool,
+) -> Result<(), CoreError> {
     validate_track_id(&track.id)?;
     validate_text("title", &track.title, false, MAX_TEXT_CHARS)?;
     validate_text("artist", &track.artist, true, MAX_TEXT_CHARS)?;
@@ -201,10 +220,10 @@ pub fn validate_track(track: &mut PluginTrack, plugin_id: &str) -> Result<(), Co
         )));
     }
     if let Some(url) = &track.cover_url {
-        validate_url("cover_url", url)?;
+        validate_url_with_policy("cover_url", url, allow_private_network)?;
     }
     if let Some(url) = &track.stream_url {
-        validate_url("stream_url", url)?;
+        validate_url_with_policy("stream_url", url, allow_private_network)?;
     }
     if let Some(reason) = &track.hidden_reason {
         validate_text("hidden_reason", reason, false, MAX_REASON_CHARS)?;
@@ -258,8 +277,19 @@ fn validate_text(
     Ok(())
 }
 
-/// Host-side URL validation: only absolute http/https URLs up to 2048 chars.
+/// Host-side URL validation: only absolute http/https URLs up to 2048 chars,
+/// and (by default) not a literal loopback/private/link-local host.
 pub fn validate_url(field: &str, url: &str) -> Result<(), CoreError> {
+    validate_url_with_policy(field, url, false)
+}
+
+/// Like [`validate_url`], with an escape hatch for local mock servers in tests.
+/// DNS names are also resolved and checked again (and pinned) before connecting.
+pub(crate) fn validate_url_with_policy(
+    field: &str,
+    url: &str,
+    allow_private_network: bool,
+) -> Result<(), CoreError> {
     if url.is_empty() || url.chars().count() > MAX_URL_CHARS {
         return Err(CoreError::InvalidInput(format!(
             "{field} 无效：长度必须为 1-{MAX_URL_CHARS} 个字符"
@@ -274,6 +304,17 @@ pub fn validate_url(field: &str, url: &str) -> Result<(), CoreError> {
         return Err(CoreError::InvalidInput(format!(
             "{field} 无效：仅允许 http 或 https 地址"
         )));
+    }
+    if !allow_private_network {
+        if let Ok(parsed) = url::Url::parse(url) {
+            if let Some(host) = parsed.host_str() {
+                if crate::net_guard::host_is_blocked_name(host) {
+                    return Err(CoreError::InvalidInput(format!(
+                        "{field} 无效：禁止访问本机、内网或链路本地地址：{host}"
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -303,13 +344,23 @@ pub fn parse_resolve_params(value: &Value, plugin_id: &str) -> Result<PluginTrac
 
 /// Validate `resolve` response `{"stream_url","format","size_bytes","cover_url"}`.
 pub fn parse_resolve_response(value: &Value) -> Result<ResolveResult, CoreError> {
+    parse_resolve_response_with_policy(value, false)
+}
+
+/// Like [`parse_resolve_response`], with an escape hatch for local mock
+/// servers in tests.
+pub(crate) fn parse_resolve_response_with_policy(
+    value: &Value,
+    allow_private_network: bool,
+) -> Result<ResolveResult, CoreError> {
     let Some(obj) = value.as_object() else {
         return Err(CoreError::InvalidInput(
             "resolve 响应必须是 JSON 对象".into(),
         ));
     };
-    let stream_url = parse_optional_url(obj.get("stream_url"), "stream_url")?;
-    let cover_url = parse_optional_url(obj.get("cover_url"), "cover_url")?;
+    let stream_url =
+        parse_optional_url(obj.get("stream_url"), "stream_url", allow_private_network)?;
+    let cover_url = parse_optional_url(obj.get("cover_url"), "cover_url", allow_private_network)?;
     let format = match obj.get("format") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -347,14 +398,18 @@ pub fn parse_resolve_response(value: &Value) -> Result<ResolveResult, CoreError>
     })
 }
 
-fn parse_optional_url(value: Option<&Value>, field: &str) -> Result<Option<String>, CoreError> {
+fn parse_optional_url(
+    value: Option<&Value>,
+    field: &str,
+    allow_private_network: bool,
+) -> Result<Option<String>, CoreError> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
             let s = v.as_str().ok_or_else(|| {
                 CoreError::InvalidInput(format!("resolve 响应的 {field} 必须是字符串或 null"))
             })?;
-            validate_url(field, s).map_err(|e| {
+            validate_url_with_policy(field, s, allow_private_network).map_err(|e| {
                 CoreError::InvalidInput(format!("resolve 响应的 {e}"))
             })?;
             Ok(Some(s.to_string()))

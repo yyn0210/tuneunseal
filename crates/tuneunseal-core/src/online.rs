@@ -3,8 +3,8 @@
 //!
 //! Search stage A runs each plugin's `search` method in parallel and stage B
 //! resolves missing size/stream metadata through the plugin's `resolve`
-//! method under a shared time budget. The host only passes metadata back to
-//! the UI; online operations never write media to disk.
+//! method under a shared time budget, and playback/download resolve through
+//! the same plugin contract while host code performs all audio transfers.
 
 #[cfg(test)]
 mod tests;
@@ -12,15 +12,19 @@ mod tests;
 use crate::model::Settings;
 use crate::plugins::online_search::{
     build_resolve_params, build_search_params, ensure_online_search_capability,
-    parse_resolve_response, parse_search_response, validate_url, PluginTrack, ResolveResult,
+    parse_resolve_response_with_policy, parse_search_response_with_policy,
+    validate_url_with_policy, PluginTrack, ResolveResult,
 };
 use crate::plugins::{
     PluginCallResponse, PluginManager, PluginRuntime, CAPABILITY_ONLINE_SEARCH,
 };
 use crate::CoreError;
+use reqwest::header::{HeaderMap, CONTENT_LENGTH, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
@@ -33,8 +37,13 @@ pub const ONLINE_LIMIT_DEFAULT: u32 = 20;
 /// Number of parallel probe workers during search stage B.
 pub const PROBE_THREADS: usize = 12;
 
-/// Maximum accepted size of an online track reported by a plugin.
-pub const AUDIO_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Minimum size of a downloaded full track; anything shorter is treated as an
+/// error prompt / preview clip.
+pub const MIN_DOWNLOADED_BYTES: u64 = 32 * 1024;
+
+/// Maximum accepted size of an online track reported by a plugin and of any
+/// audio transfer performed by the host.
+pub const AUDIO_MAX_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Minimum audio size accepted from stage-B / stream resolution.
 const MIN_AUDIO_BYTES: u64 = 131_072;
@@ -261,25 +270,33 @@ pub fn online_hidden_counts(tracks: &[OnlineTrack]) -> (usize, usize) {
 
 // ------------------------------------------------------------------ config
 
-/// Plugin budgets for online search, probing and stream resolution.
+/// Network and plugin budgets for online search, probing and audio acquisition.
 #[derive(Clone, Debug)]
 pub struct OnlineTimeouts {
+    pub connect: Duration,
     pub search: Duration,
     /// Per-row resolve timeout during stage B probing.
     pub probe: Duration,
     /// Total stage B time budget.
     pub probe_budget: Duration,
-    /// Timeout for stream resolution.
+    /// Timeout for stream resolution at playback / download time.
     pub resolve: Duration,
+    /// Timeout for the small Range/HEAD audio probe.
+    pub audio_probe: Duration,
+    /// Timeout for the final audio download.
+    pub download: Duration,
 }
 
 impl Default for OnlineTimeouts {
     fn default() -> Self {
         Self {
+            connect: Duration::from_secs(10),
             search: Duration::from_secs(20),
             probe: Duration::from_secs(6),
             probe_budget: Duration::from_secs(15),
             resolve: Duration::from_secs(15),
+            audio_probe: Duration::from_secs(8),
+            download: Duration::from_secs(120),
         }
     }
 }
@@ -292,6 +309,10 @@ pub struct OnlineConfig {
     /// Plugin IDs disabled in settings (mirrors `Settings.disabled_plugins`).
     pub disabled_plugins: Vec<String>,
     pub timeouts: OnlineTimeouts,
+    /// Escape hatch for local mock servers in tests. Production code keeps
+    /// this `false`, which blocks loopback, private, link-local and other
+    /// non-public hosts for plugin-returned audio and cover URLs.
+    pub allow_private_network: bool,
 }
 
 impl OnlineConfig {
@@ -439,8 +460,13 @@ fn search_plugin_source(
         .call_with_timeout("search", &params, config.timeouts.search)
         .map_err(|err| err.to_string())?;
     let data = plugin_call_data(response).map_err(|err| err.to_string())?;
-    let plugin_tracks =
-        parse_search_response(&data, source_id, limit).map_err(|err| err.to_string())?;
+    let plugin_tracks = parse_search_response_with_policy(
+        &data,
+        source_id,
+        limit,
+        config.allow_private_network,
+    )
+    .map_err(|err| err.to_string())?;
     let mut rows: Vec<SearchRow> = Vec::with_capacity(plugin_tracks.len());
     for plugin_track in plugin_tracks {
         let mut row = convert_plugin_track(source_id, plugin_track);
@@ -688,10 +714,12 @@ fn probe_rows(
                 let Ok(data) = plugin_call_data(response) else {
                     continue;
                 };
-                let Ok(resolved) = parse_resolve_response(&data) else {
+                let Ok(resolved) =
+                    parse_resolve_response_with_policy(&data, config.allow_private_network)
+                else {
                     continue;
                 };
-                if apply_probe_result(&mut track, resolved) {
+                if apply_probe_result(&mut track, resolved, config.allow_private_network) {
                     out.push((index, track));
                 }
             }
@@ -709,10 +737,14 @@ fn probe_rows(
     }
 }
 
-fn apply_probe_result(track: &mut OnlineTrack, result: ResolveResult) -> bool {
+fn apply_probe_result(
+    track: &mut OnlineTrack,
+    result: ResolveResult,
+    allow_private_network: bool,
+) -> bool {
     let url = match result.stream_url.clone() {
         Some(url) => {
-            if validate_url("stream_url", &url).is_err() {
+            if validate_url_with_policy("stream_url", &url, allow_private_network).is_err() {
                 return false;
             }
             url
@@ -745,13 +777,20 @@ fn apply_probe_result(track: &mut OnlineTrack, result: ResolveResult) -> bool {
 
 // ------------------------------------------------------------------ direct link & cache
 
-fn existing_stream_url(track: &OnlineTrack) -> Option<String> {
-    track
+fn existing_stream_url(
+    track: &OnlineTrack,
+    allow_private_network: bool,
+) -> Result<Option<String>, CoreError> {
+    let Some(url) = track
         .stream_url
         .as_deref()
         .map(str::trim)
         .filter(|url| !url.is_empty() && crate::model::is_valid_http_url(url))
-        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    validate_url_with_policy("stream_url", url, allow_private_network)?;
+    Ok(Some(url.to_string()))
 }
 
 fn resolve_plugin_track_stream(
@@ -759,31 +798,38 @@ fn resolve_plugin_track_stream(
     track: &OnlineTrack,
     config: &OnlineConfig,
 ) -> Result<(String, OnlineTrack), CoreError> {
+    let allow_private_network = config.allow_private_network;
     // Missing/disabled plugins never fall back to a previously resolved URL.
     let runtime = load_plugin_runtime(source_id, config)?;
     let plugin_track = plugin_track_from_online(track);
     let params = build_resolve_params(&plugin_track);
     let response = match runtime.call_with_timeout("resolve", &params, config.timeouts.resolve) {
         Ok(response) => response,
-        Err(err) => return fallback_to_existing_stream(track, err),
+        Err(err) => return fallback_to_existing_stream(track, err, allow_private_network),
     };
     let data = match plugin_call_data(response) {
         Ok(data) => data,
-        Err(err) => return fallback_to_existing_stream(track, err),
+        Err(err) => return fallback_to_existing_stream(track, err, allow_private_network),
     };
-    let resolved = match parse_resolve_response(&data) {
+    let resolved = match parse_resolve_response_with_policy(&data, allow_private_network) {
         Ok(resolved) => resolved,
-        Err(err) => return fallback_to_existing_stream(track, err),
+        Err(err) => return fallback_to_existing_stream(track, err, allow_private_network),
     };
 
     let url = match resolved.stream_url.clone() {
         Some(url) => {
-            validate_url("stream_url", &url)?;
+            validate_url_with_policy("stream_url", &url, allow_private_network)?;
             url
         }
-        None => match existing_stream_url(track) {
+        None => match existing_stream_url(track, allow_private_network)? {
             Some(url) => url,
-            None => return fallback_to_existing_stream(track, CoreError::InvalidInput("插件未返回有效的播放地址".into())),
+            None => {
+                return fallback_to_existing_stream(
+                    track,
+                    CoreError::InvalidInput("插件未返回有效的播放地址".into()),
+                    allow_private_network,
+                )
+            }
         },
     };
     let mut updated = track.clone();
@@ -812,14 +858,16 @@ fn resolve_plugin_track_stream(
 fn fallback_to_existing_stream(
     track: &OnlineTrack,
     err: CoreError,
+    allow_private_network: bool,
 ) -> Result<(String, OnlineTrack), CoreError> {
-    match existing_stream_url(track) {
-        Some(url) => {
+    match existing_stream_url(track, allow_private_network) {
+        Ok(Some(url)) => {
             let mut updated = track.clone();
             updated.stream_url = Some(url.clone());
             Ok((url, updated))
         }
-        None => Err(err),
+        Ok(None) => Err(err),
+        Err(blocked) => Err(blocked),
     }
 }
 
@@ -834,11 +882,237 @@ pub fn resolve_online_track_stream(
 }
 
 /// Resolve a direct stream URL for a track from an enabled `online-search`
-/// plugin. The public host only resolves metadata; it never downloads media.
+/// plugin.
 pub fn resolve_online_stream_url(
     source_id: &str,
     track: &OnlineTrack,
     config: &OnlineConfig,
 ) -> Result<String, CoreError> {
     resolve_online_track_stream(source_id, track, config).map(|(url, _)| url)
+}
+
+pub(crate) fn fnv1a64(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn guess_extension(url: &str, content_type: Option<&str>) -> String {
+    const KNOWN: &[&str] = &["mp3", "flac", "ogg", "oga", "wav", "m4a", "mp4", "aac", "aiff", "aif"];
+    if let Ok(parsed) = url::Url::parse(url) {
+        let path = parsed.path().to_ascii_lowercase();
+        if let Some(ext) = path.rsplit('.').next() {
+            if KNOWN.contains(&ext) {
+                return match ext {
+                    "oga" => "ogg".to_string(),
+                    other => other.to_string(),
+                };
+            }
+        }
+    }
+    if let Some(ct) = content_type {
+        let ct = ct.to_ascii_lowercase();
+        if ct.contains("mpeg") || ct.contains("mp3") {
+            return "mp3".into();
+        }
+        if ct.contains("flac") {
+            return "flac".into();
+        }
+        if ct.contains("ogg") {
+            return "ogg".into();
+        }
+        if ct.contains("wav") {
+            return "wav".into();
+        }
+        if ct.contains("mp4") || ct.contains("m4a") {
+            return "m4a".into();
+        }
+        if ct.contains("aac") {
+            return "aac".into();
+        }
+        if ct.contains("aiff") {
+            return "aiff".into();
+        }
+    }
+    "mp3".into()
+}
+
+pub(crate) fn find_cached_file(dir: &Path, hash: &str) -> Option<PathBuf> {
+    let prefix = format!("{hash}.");
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with(&prefix) && !name.ends_with(".part") {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Stream a response into `<dir>/<hash>.<ext>` enforcing `max_bytes`. On any failure the
+/// temporary `.part` file is removed and no cache entry is created.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_to_cache_with_limit(
+    stream_url: &str,
+    headers: HeaderMap,
+    dir: &Path,
+    hash: &str,
+    max_bytes: u64,
+    options: crate::net_guard::GuardedGetOptions,
+) -> Result<PathBuf, CoreError> {
+    let mut response = crate::net_guard::get(stream_url, headers, options)?;
+    if !response.status().is_success() {
+        return Err(CoreError::Other(format!(
+            "HTTP {}",
+            response.status().as_u16()
+        )));
+    }
+    if let Some(declared) = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+    {
+        if declared > max_bytes {
+            return Err(CoreError::InvalidInput(format!(
+                "音频超过大小上限（{} 字节）",
+                max_bytes
+            )));
+        }
+    }
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let ext = guess_extension(stream_url, content_type.as_deref());
+    let part_path = dir.join(format!("{hash}.{ext}.part"));
+    let final_path = dir.join(format!("{hash}.{ext}"));
+
+    let cleanup = |part: &Path| {
+        let _ = fs::remove_file(part);
+    };
+
+    let mut file = match fs::File::create(&part_path) {
+        Ok(file) => file,
+        Err(e) => {
+            cleanup(&part_path);
+            return Err(e.into());
+        }
+    };
+    let mut total: u64 = 0;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = match response.read(&mut buffer) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(file);
+                cleanup(&part_path);
+                return Err(CoreError::Network(format!("读取响应失败：{e}")));
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > max_bytes {
+            drop(file);
+            cleanup(&part_path);
+            return Err(CoreError::InvalidInput(format!(
+                "音频超过大小上限（{} 字节）",
+                max_bytes
+            )));
+        }
+        if let Err(e) = file.write_all(&buffer[..read]) {
+            drop(file);
+            cleanup(&part_path);
+            return Err(e.into());
+        }
+    }
+    if let Err(e) = file.flush() {
+        drop(file);
+        cleanup(&part_path);
+        return Err(e.into());
+    }
+    drop(file);
+    if final_path.exists() {
+        let _ = fs::remove_file(&final_path);
+    }
+    if let Err(e) = fs::rename(&part_path, &final_path) {
+        cleanup(&part_path);
+        return Err(e.into());
+    }
+    Ok(final_path)
+}
+
+/// Download (or reuse cached) audio for an online track into
+/// `<cache>/remote/<source_id>/<hash>.<ext>`. The cache key depends only on the
+/// source ID and track ID, so replaying the same result never re-downloads.
+///
+/// The audio transfer always runs on the host, never inside the plugin HTTP
+/// bridge.
+pub fn acquire_online_audio(
+    track: &OnlineTrack,
+    cache_dir: &Path,
+    config: &OnlineConfig,
+) -> Result<PathBuf, CoreError> {
+    acquire_online_audio_inner(track, cache_dir, config)
+        .map_err(|err| CoreError::Other(format!("获取音频失败：{}", err.detail())))
+}
+
+fn acquire_online_audio_inner(
+    track: &OnlineTrack,
+    cache_dir: &Path,
+    config: &OnlineConfig,
+) -> Result<PathBuf, CoreError> {
+    let source_id = track.source_id.as_str();
+    if !is_plugin_source_available(source_id, config) {
+        return Err(missing_plugin_error(source_id));
+    }
+    let dir = cache_dir.join("remote").join(source_id);
+    fs::create_dir_all(&dir).map_err(|err| {
+        CoreError::Other(format!(
+            "无法创建缓存目录（{}）：{err}",
+            dir.display()
+        ))
+    })?;
+    let hash = format!("{:016x}", fnv1a64(&[source_id, &track.id]));
+    if let Some(cached) = find_cached_file(&dir, &hash) {
+        return Ok(cached);
+    }
+    let link = resolve_online_stream_url(source_id, track, config)?;
+    let options = crate::net_guard::GuardedGetOptions {
+        connect_timeout: config.timeouts.connect,
+        total_timeout: config.timeouts.download,
+        allow_private_network: config.allow_private_network,
+    };
+    let path = download_to_cache_with_limit(
+        &link,
+        HeaderMap::new(),
+        &dir,
+        &hash,
+        AUDIO_MAX_BYTES,
+        options,
+    )?;
+    let len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    if len < MIN_DOWNLOADED_BYTES {
+        let _ = fs::remove_file(&path);
+        return Err(CoreError::Other(
+            "音频过短，可能是提示音或试听片段".into(),
+        ));
+    }
+    Ok(path)
 }

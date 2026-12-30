@@ -54,32 +54,41 @@ impl Store {
         self.cache_dir.join("covers")
     }
 
+    /// Active cache directory for host-downloaded online audio, laid out as
+    /// `remote/<source_id>/<hash>.<ext>`.
+    pub fn remote_dir(&self) -> PathBuf {
+        self.cache_dir.join("remote")
+    }
+
     pub fn updates_dir(&self) -> PathBuf {
         self.cache_dir.join("updates")
     }
 
-    /// Legacy cache directories written by versions before 0.6.0
-    /// (`decrypted/` and `remote/`). They are no longer created or read by
-    /// online operations; [`Store::ensure_dirs`] removes them on startup and
-    /// [`Store::clear_cache`] reports/removes them on demand.
-    pub fn legacy_cache_dirs(&self) -> [PathBuf; 2] {
-        [self.cache_dir.join("decrypted"), self.cache_dir.join("remote")]
+    /// Legacy directory written by versions before 0.6.0 (`decrypted/`). It is
+    /// no longer created or read; [`Store::ensure_dirs`] removes it on startup
+    /// and [`Store::clear_cache`] reports/removes it on demand.
+    pub fn legacy_decrypted_dir(&self) -> PathBuf {
+        self.cache_dir.join("decrypted")
     }
 
     pub fn ensure_dirs(&self) -> Result<(), CoreError> {
         fs::create_dir_all(&self.data_dir)?;
-        for dir in [self.covers_dir(), self.updates_dir()] {
+        for dir in [
+            self.remote_dir(),
+            self.covers_dir(),
+            self.updates_dir(),
+        ] {
             fs::create_dir_all(dir)?;
         }
-        // Historical cache cleanup: remove decrypted/remote audio left by
-        // older versions so no decrypted or downloaded media lingers on disk.
-        for legacy in self.legacy_cache_dirs() {
-            if legacy.exists() {
-                match fs::remove_dir_all(&legacy) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
-                }
+        // Historical cache cleanup: remove decrypted audio left by older
+        // versions so no decrypted media lingers on disk. Downloaded online
+        // audio under `remote/` is an active cache and is preserved.
+        let legacy = self.legacy_decrypted_dir();
+        if legacy.exists() {
+            match fs::remove_dir_all(&legacy) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
         }
         Ok(())
@@ -245,12 +254,16 @@ impl Store {
         self.write_json("lyric_offsets.json", &sanitized)
     }
 
-    /// Delete legacy decrypted/remote caches and update-package caches.
-    /// Covers and all user data remain untouched. Returns the number of removed files.
+    /// Delete legacy decrypted audio, remote audio caches and update-package
+    /// caches. Covers and all user data remain untouched. Returns the number
+    /// of removed files.
     pub fn clear_cache(&self) -> Result<usize, CoreError> {
         let mut removed = 0usize;
-        let [legacy_decrypted, legacy_remote] = self.legacy_cache_dirs();
-        for dir in [legacy_decrypted, legacy_remote, self.updates_dir()] {
+        for dir in [
+            self.legacy_decrypted_dir(),
+            self.remote_dir(),
+            self.updates_dir(),
+        ] {
             if dir.exists() {
                 removed += count_files(&dir);
                 match fs::remove_dir_all(&dir) {
@@ -265,25 +278,65 @@ impl Store {
 
     /// Delete all local user data and caches managed by the app: settings,
     /// library, playlists, favorites, history, session, lyric offsets, plugins
-    /// data and cache (covers, update packages, legacy caches). Source audio
-    /// files on disk are never touched. Returns the number of removed files.
-    /// Directories are recreated empty so the app keeps running cleanly.
+    /// data and cache (covers, remote audio, update packages). The fallback
+    /// download folder `<data_dir>/downloads` is preserved because it holds
+    /// user-downloaded audio files. Source audio files on disk are never
+    /// touched. Returns the number of removed files. Directories are
+    /// recreated so the app keeps running cleanly.
     pub fn clear_all_data(&self) -> Result<usize, CoreError> {
-        let mut removed = 0usize;
-        for dir in [&self.data_dir, &self.cache_dir] {
-            if dir.exists() {
-                removed += count_files(dir);
-                match fs::remove_dir_all(dir) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
-                }
-            }
+        let mut removed = remove_dir_contents_except(
+            &self.data_dir,
+            &[crate::download::FALLBACK_DOWNLOAD_DIR_NAME],
+        )?;
+        if self.cache_dir != self.data_dir {
+            removed += remove_dir_contents_except(&self.cache_dir, &[])?;
         }
         fs::create_dir_all(&self.data_dir)?;
         fs::create_dir_all(&self.cache_dir)?;
         Ok(removed)
     }
+}
+
+/// Remove every entry in `dir` except direct children whose file name is in
+/// `preserve`. Returns the number of removed files.
+fn remove_dir_contents_except(dir: &Path, preserve: &[&str]) -> Result<usize, CoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry?;
+        if preserve
+            .iter()
+            .any(|name| entry.file_name() == std::ffi::OsStr::new(name))
+        {
+            continue;
+        }
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => {
+                removed += count_files(&path);
+                match fs::remove_dir_all(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Ok(_) => {
+                removed += 1;
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(removed)
 }
 
 fn count_files(dir: &Path) -> usize {
@@ -406,17 +459,59 @@ mod tests {
         fs::create_dir_all(store.updates_dir()).unwrap();
         fs::write(store.updates_dir().join("setup.exe"), b"installer").unwrap();
         fs::write(store.covers_dir().join("cover.png"), b"png").unwrap();
+        let downloads = store
+            .data_dir()
+            .join(crate::download::FALLBACK_DOWNLOAD_DIR_NAME);
+        fs::create_dir_all(downloads.join("nested")).unwrap();
+        let downloaded_song = downloads.join("song.mp3");
+        fs::write(&downloaded_song, b"downloaded audio").unwrap();
+        fs::write(downloads.join("nested").join("cover.txt"), b"keep").unwrap();
         assert!(store.data_dir().join("settings.json").exists());
 
+        // The fallback download folder is user data and must survive the reset.
         let removed = store.clear_all_data().unwrap();
-        assert!(removed >= 3, "removed {removed}");
+        assert_eq!(removed, 5, "removed {removed}");
         assert!(store.data_dir().exists());
         assert!(store.cache_dir().exists());
-        assert_eq!(fs::read_dir(store.data_dir()).unwrap().count(), 0);
+        let remaining: Vec<_> = fs::read_dir(store.data_dir())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(remaining, vec!["downloads".to_string()]);
+        assert_eq!(fs::read(&downloaded_song).unwrap(), b"downloaded audio");
+        assert_eq!(
+            fs::read(downloads.join("nested").join("cover.txt")).unwrap(),
+            b"keep"
+        );
         assert_eq!(fs::read_dir(store.cache_dir()).unwrap().count(), 0);
         assert_eq!(store.load_settings(), Settings::default());
         // User-owned audio outside the app data/cache directories is untouched.
         assert_eq!(fs::read(&source_audio).unwrap(), b"audio");
+    }
+
+    #[test]
+    fn clear_all_data_keeps_fallback_downloads_while_removing_siblings() {
+        let (dir, store) = store();
+        let downloads = store
+            .data_dir()
+            .join(crate::download::FALLBACK_DOWNLOAD_DIR_NAME);
+        fs::create_dir_all(&downloads).unwrap();
+        fs::write(downloads.join("track.flac"), b"audio").unwrap();
+        fs::write(store.data_dir().join("notes.txt"), b"remove").unwrap();
+        // A similarly named sibling is not the fallback download folder.
+        fs::create_dir_all(store.data_dir().join("downloads-old")).unwrap();
+        fs::write(store.data_dir().join("downloads-old").join("x.bin"), b"x").unwrap();
+        store.save_settings(&Settings::default()).unwrap();
+
+        let removed = store.clear_all_data().unwrap();
+        assert_eq!(removed, 3, "removed {removed}");
+        assert!(downloads.join("track.flac").exists());
+        assert!(!store.data_dir().join("downloads-old").exists());
+        assert!(!store.data_dir().join("notes.txt").exists());
+        assert!(!store.data_dir().join("settings.json").exists());
+        assert_eq!(store.load_settings(), Settings::default());
+        assert_eq!(store.data_dir().join("downloads"), dir.path().join("data").join("downloads"));
     }
 
     #[test]
@@ -576,37 +671,39 @@ mod tests {
     }
 
     #[test]
-    fn clear_cache_removes_legacy_caches_and_updates_only() {
+    fn clear_cache_removes_remote_updates_and_legacy_decrypted_only() {
         let (_dir, store) = store();
-        let [legacy_decrypted, legacy_remote] = store.legacy_cache_dirs();
+        let legacy_decrypted = store.legacy_decrypted_dir();
+        let remote = store.remote_dir();
         fs::create_dir_all(legacy_decrypted.join("nested")).unwrap();
         fs::write(legacy_decrypted.join("nested/a.mp3"), b"x").unwrap();
-        fs::create_dir_all(&legacy_remote).unwrap();
-        fs::write(legacy_remote.join("b.mp3"), b"x").unwrap();
+        fs::create_dir_all(&remote).unwrap();
+        fs::write(remote.join("b.mp3"), b"x").unwrap();
         fs::write(store.updates_dir().join("c.exe"), b"x").unwrap();
         fs::write(store.covers_dir().join("cover.jpg"), b"x").unwrap();
         store.save_favorites(&["a".into()]).unwrap();
         let removed = store.clear_cache().unwrap();
         assert_eq!(removed, 3);
         assert!(!legacy_decrypted.exists());
-        assert!(!legacy_remote.exists());
+        assert!(!remote.exists());
         assert!(!store.updates_dir().exists());
         assert!(store.covers_dir().join("cover.jpg").exists());
         assert_eq!(store.load_favorites(), vec!["a".to_string()]);
     }
 
     #[test]
-    fn ensure_dirs_cleans_legacy_decrypted_and_remote_caches() {
+    fn ensure_dirs_cleans_legacy_decrypted_and_keeps_remote_cache() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("data"), dir.path().join("cache"));
-        let [legacy_decrypted, legacy_remote] = store.legacy_cache_dirs();
+        let legacy_decrypted = store.legacy_decrypted_dir();
+        let remote = store.remote_dir();
         fs::create_dir_all(&legacy_decrypted).unwrap();
         fs::write(legacy_decrypted.join("old.mp3"), b"x").unwrap();
-        fs::create_dir_all(&legacy_remote).unwrap();
-        fs::write(legacy_remote.join("old.mp3"), b"x").unwrap();
+        fs::create_dir_all(&remote).unwrap();
+        fs::write(remote.join("cached.mp3"), b"x").unwrap();
         store.ensure_dirs().unwrap();
         assert!(!legacy_decrypted.exists());
-        assert!(!legacy_remote.exists());
+        assert!(remote.join("cached.mp3").exists());
         assert!(store.covers_dir().exists());
         assert!(store.updates_dir().exists());
     }
