@@ -87,3 +87,21 @@
 | SBOM | `tuneunseal-sbom-0.6.1.cdx.json`（CycloneDX 1.5，784 组件，组件版本 `0.6.1`，确定性校验通过，337,634 bytes） |
 | `v0.6.0` 处置 | 保留 `v0.6.0` Release 及其全部已发布资产与 tag，不删除、不覆盖、不移动 tag |
 | 已知遗留项 | 未签名/未公证（所有者接受）；私有 Gitea 历史重写、第三方上游凭据轮换、Gitea 令牌/传输切换未执行；更新签名私钥托管核验未完成；GitHub 旧对象在平台 GC 前可能仍可按 SHA 访问；Linux/macOS 仅在 GitHub Actions 构建验证，未做交互式启动/原生 arm64 运行；商业化/上架/规模化分发前需律师复核跨境与国内资质；本次恢复通用插件驱动在线播放/下载不改变其余合规边界 |
+
+## 10. 发布记录：v0.6.2（2026-12-31）
+
+| 项目 | 记录 |
+| --- | --- |
+| 版本 / Tag | `0.6.2` / `v0.6.2`（annotated tag 对象 `0e50faf9ba19bd623486c5c3605a718ddabb05ec`，指向公开快照 `72b98881a07077fc2b3645322cbf8128c64bcd40`） |
+| 变更内容 | 合并 PRODUCT-121（在线搜索页面 UI/UE 全面优化，`d6848e2`，合并 `bf385ad`）、PRODUCT-124（搜索设置默认收起、统一状态面板、7/6 列结果表、错误处理与键盘/无障碍细节完善及单测补强，`dc57122`，合并 `eef069f`）；发布准备提交 `36d5e4b`；产物敏感扫描修复提交 `6f91987`（`scan-sensitive.mjs artifacts` 跳过压缩容器原始字节匹配，解压后载荷仍由平台 job 与合规 job 扫描） |
+| 公开快照 commit | `72b98881a07077fc2b3645322cbf8128c64bcd40`（`origin/master` 与 tag 指向同一提交；完整仓库 `private/master` 为 `6f91987` 加本次发布记录提交） |
+| 工作流 | 首次 `Package` 运行 `52915663177` 因 Linux 产物扫描将压缩容器高熵字节误报为敏感项（57 处）而失败，取消后以 `6f91987` 修复；未发布的 `v0.6.2` tag 由 `127cc076a88db54d84da2511a08cb8f7574c2317` 更新至修复后快照 `72b9888`，随后 tag push 触发的 `Package` 运行 `52917431309` 在切换到手动发布运行后取消；最终 `Package` 运行 `52917460559`（`workflow_dispatch` on `v0.6.2`，`macos_mode=universal`，`publish=true`，`release` environment 审批；全部 7 个 job 成功）：`https://github.com/yyn0210/tuneunseal/actions/runs/52917460559`。GitHub approvals API 显示 `release` 审批记录为 `yyn0210` 的 `approved`（comment 为空）；审批后发布 job 于 `2026-12-31T07:15:41Z` 启动，Release 于 `2026-12-31T07:16:19Z` 发布，本次代理未执行审批操作 |
+| Lint | `52917431304`（tag）与 `52917393442`（master）均 `completed/success`（`cargo-deny`、notices、SBOM、合规检查、敏感扫描、`actionlint`/`shellcheck`、发布脚本回归测试） |
+| 本地验证 | 最终待发布树（`6f91987`）上 `cargo build -p tuneunseal-app` 通过；`cargo test --workspace --no-fail-fast` 通过（263 passed / 0 failed / 2 ignored，ignored 为 `real_device`）；`packaging/check-version.sh --root .` 输出 `0.6.2`；`generate_third_party_notices.py --check`、`check_compliance_artifacts.py --repo-only`、SBOM 生成与 `--check`（784 组件、版本 `0.6.2`）、`bash -n packaging/*.sh`、`bash packaging/test-release-scripts.sh`（188 项，0 失败）、`node tools/scan-sensitive.mjs source`（229 文件，0 禁止项）通过；本地未安装 `cargo-deny`，以 CI `Lint` 结果为准 |
+| Release | `https://github.com/yyn0210/tuneunseal/releases/tag/v0.6.2`（非 draft、非 prerelease，`publishedAt=2026-12-31T07:16:19Z`） |
+| 发布资产（16） | `TuneUnseal-0.6.2-Setup.exe`（12,281,043 bytes）、`TuneUnseal-0.6.2-linux-x86_64.deb`（17,864,784）、`TuneUnseal-0.6.2-linux-x86_64.tar.gz`（24,212,662）、`TuneUnseal-0.6.2-macos-universal.dmg`（34,417,893）、`tuneunseal-sbom-0.6.2.cdx.json`（337,634）、`SHA256SUMS.txt`（1,303）、`LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md`（322,730）、`PRIVACY.md`、`TERMS.md`、`COPYRIGHT.md`、`TAKEDOWN.md`、`SECURITY.md`、`SIGNING_STATUS-windows.txt`、`SIGNING_STATUS-macos.txt`；`SHA256SUMS.txt` 覆盖其余 15 个资产，15 条摘要与 GitHub API 资产 digest 全部一致（0 不一致），`SHA256SUMS.txt` 自身 SHA-256 `5e5a9c6d1a30064498b84e81023b9f08c2b6f12c03f4af8b3f852aebcb7d1678` 与 GitHub digest 一致；8 份合规文件实际下载内容均为有效 UTF-8 LF、与 tag `72b9888` 仓库内容一致且无“待核实”；SBOM 重新生成内容 SHA-256 与 Release 资产 digest `54c4346f…` 一致（CycloneDX 1.5，784 组件，版本 `0.6.2`） |
+| 发布说明 | Release 正文已更新，顶部突出 PRODUCT-121（在线搜索页面 UI/UE 全面优化）与 PRODUCT-124（搜索设置默认收起、统一状态面板、7/6 列结果表、错误处理与键盘/无障碍细节完善及单测补强）；保留合规边界不变、安装表、合规文件/SBOM 清单、校验方法、签名/公证披露、`tuneunseal.update.v2` 说明，无“待核实” |
+| 签名状态 | `SIGNING_STATUS: blocked`（Windows 未 Authenticode 签名；macOS 仅 ad-hoc、未 Developer ID 签名/公证）；`AUTO_INSTALL_ENABLED = false`；Release 正文与 `SECURITY.md` 已如实披露；未部署或上传自动更新清单 |
+| SBOM | `tuneunseal-sbom-0.6.2.cdx.json`（CycloneDX 1.5，784 组件，组件版本 `0.6.2`，确定性校验通过，337,634 bytes） |
+| 既有版本处置 | 保留 `v0.6.0`、`v0.6.1` 的 Release、全部已发布资产与 tag，不删除、不覆盖、不移动其 tag；`v0.6.2` 标签在首次发布前仅用于未发布的修复前快照，发布后未再移动 |
+| 已知遗留项 | 未签名/未公证（所有者接受）；私有 Gitea 历史重写、第三方上游凭据轮换、Gitea 令牌/传输切换未执行；更新签名私钥托管核验未完成；GitHub 旧对象在平台 GC 前可能仍可按 SHA 访问；Linux/macOS 仅在 GitHub Actions 构建验证，未做交互式启动/原生 arm64 运行；商业化/上架/规模化分发前需律师复核跨境与国内资质；本次仅调整在线搜索页面 UI/UE 与审查观察项，不改变其余合规边界 |
