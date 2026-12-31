@@ -115,7 +115,7 @@
 | `name` | string | 去除首尾空白后 1–100 个字符 |
 | `version` | string | semver（如 `1.0.0`、`1.2.3-beta.1+build`），1–64 个字符，不允许前导零 |
 | `api_version` | integer | 必须为 `2`；其他值安装/扫描时拒绝 |
-| `min_app_version` | string | semver，且必须 ≤ 当前应用版本（当前为 `0.6.1`） |
+| `min_app_version` | string | semver，且必须 ≤ 当前应用版本（当前为 `0.6.2`） |
 | `description` | string | 可选，默认 `""`，≤ 2000 个字符 |
 | `author` | string | 可选，默认 `""`，≤ 200 个字符 |
 | `homepage` | string | 可选，仅允许 `http://` / `https://`，≤ 500 个字符 |

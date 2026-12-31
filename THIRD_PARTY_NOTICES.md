@@ -5,8 +5,8 @@
 
 ## 0. 生成基准
 
-- 工作区版本：`0.6.1`（根 `Cargo.toml`）
-- 锁定文件：`Cargo.lock`（SHA-256：`6b3edc1386a53e47209dba2d2682c502d1c116c62aaa46533487af332042d606`）
+- 工作区版本：`0.6.2`（根 `Cargo.toml`）
+- 锁定文件：`Cargo.lock`（SHA-256：`6d25356339384e330982913f07e6c076e9ab5cdf5afd3083881036772e5b5a98`）
 - 第三方包总数：**784**（crates.io registry 包 783 个 + 本仓库 `vendor/gpui_platform_windows` 1 个）
 - 生成方式：`python tools/generate_third_party_notices.py`（读取 `cargo metadata --format-version 1 --offline --locked`、本地 cargo registry 中的随包 LICENSE/NOTICE 文件，以及 SPDX 标准许可证文本）。请勿手工编辑本文件；依赖变化后重新生成并在 code review 中审阅 diff。
 
@@ -151,7 +151,7 @@
 
 | 类别 | 位置与数量 | 来源 / 现状 | 维护方式 |
 | --- | --- | --- | --- |
-| 界面 SVG 图标 | `crates/tuneunseal-app/assets/icons/*.svg`（45 个） | **AI 生成**（项目所有者确认）；不源自 Feather Icons、Lucide 或其他第三方图标库，无第三方归属 | 新增图标同样需为原创或 AI 生成，并在提交说明中记录；如未来引入第三方图标，须在此列明来源、作者、许可证并补充全文。 |
+| 界面 SVG 图标 | `crates/tuneunseal-app/assets/icons/*.svg`（46 个） | **AI 生成**（项目所有者确认）；不源自 Feather Icons、Lucide 或其他第三方图标库，无第三方归属 | 新增图标同样需为原创或 AI 生成，并在提交说明中记录；如未来引入第三方图标，须在此列明来源、作者、许可证并补充全文。 |
 | 托盘与应用图标 | `crates/tuneunseal-app/assets/tray.ico`、`packaging/assets/tuneunseal.ico`、`tuneunseal.icns`、`packaging/assets/icons/<N>x<N>/tuneunseal.png` | **AI 生成**（项目所有者确认），由 `packaging/assets/generate-icons.py` 从项目自有图形派生，不产生新的第三方素材 | 派生脚本与源图随仓库维护。 |
 | 界面截图 | `docs/design/*.png` 与 `docs/design/screenshots/*.png`（共 17 张） | **脚本合成的合成占位图**：由 `tools/generate_synthetic_assets.py` 生成，使用虚构界面元素与合成色块/波形，不含真实曲库、专辑封面、歌词或第三方内容 | 需要更新时重新运行生成脚本；合成图仅用于说明布局，不随三平台安装包分发。 |
 | 测试音频 | `crates/tuneunseal-player/tests/fixtures/audio/*`（5 个：`beep.wav`、`beep3.ogg`、`music.flac`、`music.m4a`、`music.mp3`） | **脚本合成的合成音频**：由 `tools/generate_synthetic_assets.py` 生成正弦波/合成音色，标签为 `TuneUnseal`/虚构曲名，不含 Rodio 仓库音频或真实演奏录音 | 重新生成即可；不依赖外部网络或第三方音频授权。 |
@@ -159,9 +159,9 @@
 **图标文件清单（AI 生成）**：
 
 <details>
-<summary>展开 45 个 SVG 文件</summary>
+<summary>展开 46 个 SVG 文件</summary>
 
-`check.svg`, `chevron-down.svg`, `chevron-left.svg`, `chevron-right.svg`, `clock.svg`, `close.svg`, `cloud.svg`, `disc.svg`, `download.svg`, `edit.svg`, `folder.svg`, `heart-filled.svg`, `heart.svg`, `home.svg`, `lyrics.svg`, `mini-player.svg`, `moon.svg`, `music.svg`, `next.svg`, `online-search.svg`, `pause.svg`, `play-next.svg`, `play.svg`, `playlist.svg`, `plugin.svg`, `plus.svg`, `prev.svg`, `queue.svg`, `refresh.svg`, `repeat-one.svg`, `repeat.svg`, `search.svg`, `settings.svg`, `shield.svg`, `shuffle.svg`, `sidebar.svg`, `sliders.svg`, `spectrum.svg`, `sun.svg`, `trash.svg`, `volume-x.svg`, `volume.svg`, `window-maximize.svg`, `window-minimize.svg`, `window-restore.svg`
+`check.svg`, `chevron-down.svg`, `chevron-left.svg`, `chevron-right.svg`, `chevron-up.svg`, `clock.svg`, `close.svg`, `cloud.svg`, `disc.svg`, `download.svg`, `edit.svg`, `folder.svg`, `heart-filled.svg`, `heart.svg`, `home.svg`, `lyrics.svg`, `mini-player.svg`, `moon.svg`, `music.svg`, `next.svg`, `online-search.svg`, `pause.svg`, `play-next.svg`, `play.svg`, `playlist.svg`, `plugin.svg`, `plus.svg`, `prev.svg`, `queue.svg`, `refresh.svg`, `repeat-one.svg`, `repeat.svg`, `search.svg`, `settings.svg`, `shield.svg`, `shuffle.svg`, `sidebar.svg`, `sliders.svg`, `spectrum.svg`, `sun.svg`, `trash.svg`, `volume-x.svg`, `volume.svg`, `window-maximize.svg`, `window-minimize.svg`, `window-restore.svg`
 
 </details>
 

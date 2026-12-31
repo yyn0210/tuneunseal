@@ -9,7 +9,7 @@ use tuneunseal_core::plugins::{
 };
 use tuneunseal_core::store::Store;
 
-pub const HELP_TEXT: &str = "TuneUnseal 0.6.1 — 跨平台桌面音乐播放器
+pub const HELP_TEXT: &str = "TuneUnseal 0.6.2 — 跨平台桌面音乐播放器
 
 用法:
   tuneunseal                              启动桌面应用

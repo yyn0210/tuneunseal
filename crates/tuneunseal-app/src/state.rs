@@ -1951,7 +1951,7 @@ mod tests {
 
         input.plugin_ready = true;
         input.settings_expanded = true;
-        input.source_ids = vec!["qq".into(), "kugou".into()];
+        input.source_ids = vec!["demo".into(), "demo2".into()];
         input.has_toolbar = true;
         input.has_selection_row = true;
         input.show_error_toggle = true;
@@ -1971,8 +1971,8 @@ mod tests {
             ONLINE_FOCUS_QUERY,
             ONLINE_FOCUS_SEARCH,
             ONLINE_FOCUS_SETTINGS,
-            "source:qq",
-            "source:kugou",
+            "source:demo",
+            "source:demo2",
             ONLINE_FOCUS_LIMIT_DEC,
             ONLINE_FOCUS_LIMIT_INC,
             ONLINE_FOCUS_FILTER,
@@ -2007,13 +2007,13 @@ mod tests {
             hidden_reason: None,
             plugin_data: None,
         };
-        let item = online_queue_item(&track, "酷我", PathBuf::from("C:/cache/remote/demo/a.flac"));
+        let item = online_queue_item(&track, "示例音源", PathBuf::from("C:/cache/remote/demo/a.flac"));
         assert_eq!(item.id, "online:demo:1001");
         assert_eq!(item.title, "合成曲目");
         assert_eq!(item.artist, "示例歌手");
         assert_eq!(item.album, "示例专辑");
         assert_eq!(item.duration_ms, 269_000);
-        assert_eq!(item.source_label.as_deref(), Some("酷我"));
+        assert_eq!(item.source_label.as_deref(), Some("示例音源"));
     }
 
     #[test]
@@ -2022,7 +2022,7 @@ mod tests {
         let all = vec![
             "demo:1".to_string(),
             "demo2:2".to_string(),
-            "qq:3".to_string(),
+            "demo3:3".to_string(),
         ];
         toggle_online_track_selected(&mut selected, "demo2:2");
         // The filtered view only exposes the last row; the hidden selection stays.
@@ -2031,7 +2031,7 @@ mod tests {
 
         toggle_online_select_all(&mut selected, &all[1..]);
         assert!(selected.contains("demo2:2"));
-        assert!(selected.contains("qq:3"));
+        assert!(selected.contains("demo3:3"));
         assert!(!selected.contains("demo:1"));
         assert_eq!(online_selected_count(&selected, &all), 2);
 
