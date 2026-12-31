@@ -1,4 +1,4 @@
-﻿//! Online search page: search card, result toolbar, summary, table and state panels.
+//! Online search page: search card, result toolbar, summary, table and state panels.
 
 use crate::app::TuneUnsealApp;
 use crate::state::*;
@@ -159,6 +159,7 @@ impl TuneUnsealApp {
         id: &'static str,
         key: &str,
         symbol: &'static str,
+        aria_label: &'static str,
         enabled: bool,
         colors: &ThemeColors,
         window: &Window,
@@ -186,7 +187,7 @@ impl TuneUnsealApp {
             .text_color(if enabled { colors.text } else { colors.muted })
             .track_focus(&handle)
             .role(Role::Button)
-            .aria_label(symbol)
+            .aria_label(aria_label)
             .on_click(cx.listener(move |this, _, _window, cx| {
                 if enabled {
                     on_click(this, cx);
@@ -1198,6 +1199,7 @@ impl TuneUnsealApp {
                 "online-limit-dec",
                 ONLINE_FOCUS_LIMIT_DEC,
                 "\u{2212}",
+                "减少每源条数",
                 dec_enabled,
                 &colors,
                 window,
@@ -1208,6 +1210,7 @@ impl TuneUnsealApp {
                 "online-limit-inc",
                 ONLINE_FOCUS_LIMIT_INC,
                 "+",
+                "增加每源条数",
                 inc_enabled,
                 &colors,
                 window,
@@ -1303,11 +1306,8 @@ impl TuneUnsealApp {
         // ---- derived result values ----
         let (hidden_no_link, hidden_trial) = online::online_hidden_counts(&self.online_results);
         let hidden_total = hidden_no_link + hidden_trial;
-        let playable_total = self
-            .online_results
-            .iter()
-            .filter(|track| track.playable)
-            .count();
+        let playable_total =
+            online_playable_total(searching, &self.online_preview, &self.online_results);
         let all_failed = online_all_sources_failed(
             playable_total,
             self.online_errors.len(),

@@ -381,6 +381,87 @@ pub fn is_activation_key(key: &str) -> bool {
     matches!(key.to_ascii_lowercase().as_str(), "enter" | "space")
 }
 
+/// Where `Ctrl+F` moves keyboard focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusSearchTarget {
+    OnlineQuery,
+    GlobalSearch,
+}
+
+/// `Ctrl+F` is page-scoped on the online search page and global elsewhere.
+pub fn focus_search_target(on_online_search_page: bool) -> FocusSearchTarget {
+    if on_online_search_page {
+        FocusSearchTarget::OnlineQuery
+    } else {
+        FocusSearchTarget::GlobalSearch
+    }
+}
+
+/// Result of the online-search-specific key branch before global shortcut
+/// resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnlineKeyAction {
+    TabFocus { backwards: bool },
+    StartSearch,
+    Suppress,
+    FallThrough,
+}
+
+/// Inputs for deciding how a key press is handled on the online search page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlineKeyInput {
+    pub on_online_page: bool,
+    pub modal_open: bool,
+    pub key: String,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub text_focused: bool,
+    pub query_focused: bool,
+    pub filter_focused: bool,
+    pub query_composing: bool,
+    pub online_control_focused: bool,
+}
+
+/// Pure key-dispatch decision for the online search page: Tab focus cycling,
+/// Enter-to-search (IME composition confirms only), filter Enter no-op, and
+/// Enter/Space activation claim on focused online controls.
+pub fn online_key_action(input: &OnlineKeyInput) -> OnlineKeyAction {
+    if !input.on_online_page || input.modal_open {
+        return OnlineKeyAction::FallThrough;
+    }
+    let key = input.key.to_ascii_lowercase();
+    if key == "tab" && !input.ctrl && !input.alt {
+        return OnlineKeyAction::TabFocus {
+            backwards: input.shift,
+        };
+    }
+    if input.text_focused {
+        if key == "enter" && !input.ctrl && !input.alt {
+            if input.query_focused {
+                return if input.query_composing {
+                    OnlineKeyAction::Suppress
+                } else {
+                    OnlineKeyAction::StartSearch
+                };
+            }
+            if input.filter_focused {
+                return OnlineKeyAction::Suppress;
+            }
+        }
+        return OnlineKeyAction::FallThrough;
+    }
+    if is_activation_key(&key)
+        && !input.ctrl
+        && !input.alt
+        && !input.shift
+        && input.online_control_focused
+    {
+        return OnlineKeyAction::Suppress;
+    }
+    OnlineKeyAction::FallThrough
+}
+
 /// Format an epoch timestamp (milliseconds) as `YYYY-MM-DD HH:MM:SS UTC`.
 pub fn format_audit_ts(ms: u64) -> String {
     let total_secs = ms / 1000;
@@ -640,6 +721,18 @@ pub fn online_all_sources_failed(
     playable_total == 0 && error_count > 0 && error_count >= selected_source_count.max(1)
 }
 
+/// Playable row count for the current search generation. While searching the
+/// visible rows come from the live preview; after completion they come from
+/// final results. Error expansion must follow the rows actually shown.
+pub fn online_playable_total(
+    searching: bool,
+    preview: &[OnlineTrack],
+    results: &[OnlineTrack],
+) -> usize {
+    let tracks = if searching { preview } else { results };
+    tracks.iter().filter(|track| track.playable).count()
+}
+
 /// Default expansion of per-source error details after a search completes:
 /// collapsed when playable results exist, expanded when none are playable.
 pub fn online_errors_default_expanded(playable_total: usize, error_count: usize) -> bool {
@@ -703,6 +796,20 @@ pub fn online_plugin_availability(
     } else {
         OnlinePluginAvailability::DisabledOrInvalid
     }
+}
+
+/// Best-effort classification of an invalid plugin directory: only raw
+/// manifests that still declare the `online-search` capability count as
+/// potential online-search plugins. Unrelated broken plugins are ignored.
+pub fn manifest_text_may_be_online_search(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| value.get("capabilities")?.as_array().cloned())
+        .is_some_and(|capabilities| {
+            capabilities
+                .iter()
+                .any(|capability| capability.as_str() == Some("online-search"))
+        })
 }
 
 /// Format the download-directory hint with only the final directory name.
@@ -903,6 +1010,26 @@ pub fn online_focus_row_play_key(track_key: &str) -> String {
 
 pub fn online_focus_row_download_key(track_key: &str) -> String {
     format!("row-download:{track_key}")
+}
+
+/// Whether a cached online focus-handle key is still referenced by the current
+/// plugin sources or result/preview tracks. Static control keys are retained;
+/// dynamic `source:{id}` and `row-*:{source_id}:{id}` keys are pruned once the
+/// source or track disappears.
+pub fn online_focus_handle_retained(
+    key: &str,
+    source_ids: &[String],
+    track_keys: &[String],
+) -> bool {
+    if let Some(source_id) = key.strip_prefix("source:") {
+        return source_ids.iter().any(|id| id == source_id);
+    }
+    for prefix in ["row-check:", "row-play:", "row-download:"] {
+        if let Some(track_key) = key.strip_prefix(prefix) {
+            return track_keys.iter().any(|key| key == track_key);
+        }
+    }
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1466,6 +1593,167 @@ mod tests {
         assert!(is_activation_key("enter"));
         assert!(is_activation_key("Space"));
         assert!(!is_activation_key("a"));
+    }
+
+    fn online_key_input(key: &str) -> OnlineKeyInput {
+        OnlineKeyInput {
+            on_online_page: true,
+            modal_open: false,
+            key: key.to_string(),
+            ctrl: false,
+            alt: false,
+            shift: false,
+            text_focused: false,
+            query_focused: false,
+            filter_focused: false,
+            query_composing: false,
+            online_control_focused: false,
+        }
+    }
+
+    #[test]
+    fn online_key_action_covers_tab_enter_ime_and_filter() {
+        // Tab cycles the page focus order; Ctrl+Tab falls through.
+        assert_eq!(
+            online_key_action(&online_key_input("tab")),
+            OnlineKeyAction::TabFocus { backwards: false }
+        );
+        let mut input = online_key_input("tab");
+        input.shift = true;
+        assert_eq!(
+            online_key_action(&input),
+            OnlineKeyAction::TabFocus { backwards: true }
+        );
+        input.ctrl = true;
+        assert_eq!(online_key_action(&input), OnlineKeyAction::FallThrough);
+
+        // Query Enter triggers search unless IME is composing.
+        let mut input = online_key_input("enter");
+        input.text_focused = true;
+        input.query_focused = true;
+        assert_eq!(online_key_action(&input), OnlineKeyAction::StartSearch);
+        input.query_composing = true;
+        assert_eq!(online_key_action(&input), OnlineKeyAction::Suppress);
+        input.query_composing = false;
+        input.ctrl = true;
+        assert_eq!(online_key_action(&input), OnlineKeyAction::FallThrough);
+
+        // Filter Enter never searches or moves focus.
+        let mut input = online_key_input("enter");
+        input.text_focused = true;
+        input.filter_focused = true;
+        assert_eq!(online_key_action(&input), OnlineKeyAction::Suppress);
+
+        // Enter/Space activation is claimed only on focused online controls.
+        let mut input = online_key_input("space");
+        input.online_control_focused = true;
+        assert_eq!(online_key_action(&input), OnlineKeyAction::Suppress);
+        let mut input = online_key_input("enter");
+        input.online_control_focused = true;
+        assert_eq!(online_key_action(&input), OnlineKeyAction::Suppress);
+        input.shift = true;
+        assert_eq!(online_key_action(&input), OnlineKeyAction::FallThrough);
+        let mut input = online_key_input("space");
+        input.online_control_focused = false;
+        assert_eq!(online_key_action(&input), OnlineKeyAction::FallThrough);
+
+        // Other pages and open modals skip the online page branch entirely.
+        let mut input = online_key_input("tab");
+        input.on_online_page = false;
+        assert_eq!(online_key_action(&input), OnlineKeyAction::FallThrough);
+        let mut input = online_key_input("enter");
+        input.text_focused = true;
+        input.query_focused = true;
+        input.modal_open = true;
+        assert_eq!(online_key_action(&input), OnlineKeyAction::FallThrough);
+
+        // Ctrl+F is page-scoped on the online page and global elsewhere.
+        assert_eq!(
+            focus_search_target(true),
+            FocusSearchTarget::OnlineQuery
+        );
+        assert_eq!(
+            focus_search_target(false),
+            FocusSearchTarget::GlobalSearch
+        );
+        // A focused text input blocks Ctrl+F from becoming a global shortcut.
+        assert_eq!(resolve_shortcut("f", true, false, false, true), None);
+    }
+
+    #[test]
+    fn online_searching_errors_follow_preview_playable_rows() {
+        let track = OnlineTrack {
+            source_id: "demo".into(),
+            id: "1".into(),
+            title: "晴天".into(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 0,
+            format: String::new(),
+            size_bytes: 0,
+            cover_url: None,
+            stream_url: None,
+            playable: true,
+            hidden_reason: None,
+            plugin_data: None,
+        };
+        let preview = vec![track.clone()];
+        let results: Vec<OnlineTrack> = Vec::new();
+        let searching_total = online_playable_total(true, &preview, &results);
+        assert_eq!(searching_total, 1);
+        // Playable preview rows keep per-source errors collapsed while searching.
+        assert!(!online_errors_effective_expanded(None, searching_total, 1));
+        let empty_preview_total = online_playable_total(true, &[], &results);
+        assert_eq!(empty_preview_total, 0);
+        assert!(online_errors_effective_expanded(None, empty_preview_total, 1));
+        // Completed searches use final results, not the discarded preview.
+        assert_eq!(online_playable_total(false, &preview, &results), 0);
+    }
+
+    #[test]
+    fn online_focus_handles_drop_stale_source_and_row_keys() {
+        let sources = vec!["demo".to_string()];
+        let tracks = vec!["demo:1".to_string()];
+        assert!(online_focus_handle_retained(
+            ONLINE_FOCUS_SEARCH,
+            &sources,
+            &tracks
+        ));
+        assert!(online_focus_handle_retained(
+            &online_focus_source_key("demo"),
+            &sources,
+            &tracks
+        ));
+        assert!(!online_focus_handle_retained(
+            &online_focus_source_key("removed"),
+            &sources,
+            &tracks
+        ));
+        for key in [
+            online_focus_row_check_key("demo:1"),
+            online_focus_row_play_key("demo:1"),
+            online_focus_row_download_key("demo:1"),
+        ] {
+            assert!(online_focus_handle_retained(&key, &sources, &tracks));
+        }
+        for key in [
+            online_focus_row_check_key("old:9"),
+            online_focus_row_play_key("old:9"),
+            online_focus_row_download_key("old:9"),
+        ] {
+            assert!(!online_focus_handle_retained(&key, &sources, &tracks));
+        }
+    }
+
+    #[test]
+    fn invalid_plugin_manifest_classification_checks_online_search_capability() {
+        assert!(manifest_text_may_be_online_search(
+            r#"{"capabilities":["ui","online-search"]}"#
+        ));
+        assert!(!manifest_text_may_be_online_search(
+            r#"{"capabilities":["cli"]}"#
+        ));
+        assert!(!manifest_text_may_be_online_search("{oops"));
     }
 
     #[test]

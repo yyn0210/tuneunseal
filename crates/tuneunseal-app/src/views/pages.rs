@@ -1,4 +1,4 @@
-﻿//! Main content pages: home, library, collections, sources, equalizer and settings.
+//! Main content pages: home, library, collections, sources, equalizer and settings.
 
 use crate::app::TuneUnsealApp;
 use crate::legal::{self, LegalDoc};

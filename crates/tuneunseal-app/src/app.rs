@@ -1,4 +1,4 @@
-﻿//! GPUI root view and application controller for TuneUnseal.
+//! GPUI root view and application controller for TuneUnseal.
 
 use crate::platform::{self, SystemAction, SystemIntegration};
 use crate::state::*;
@@ -133,6 +133,21 @@ fn duplicate_installed_plugin_id(message: &str) -> Option<String> {
     }
 }
 
+/// Count invalid plugin directories that still declare the `online-search`
+/// capability in their raw `plugin.json`; unrelated broken plugins do not
+/// count as online-search plugins for the availability state panel.
+fn count_invalid_online_plugins(plugins: &[InstalledPlugin]) -> usize {
+    plugins
+        .iter()
+        .filter(|plugin| !plugin.is_valid())
+        .filter(|plugin| {
+            std::fs::read_to_string(plugin.dir.join("plugin.json"))
+                .map(|text| manifest_text_may_be_online_search(&text))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
 /// Root application view held by the GPUI window.
 pub struct TuneUnsealApp {
     pub(crate) store: Store,
@@ -172,6 +187,7 @@ pub struct TuneUnsealApp {
     pub(crate) online_settings_expanded: bool,
     pub(crate) online_errors_expanded: Option<bool>,
     pub(crate) online_focus_handles: RefCell<BTreeMap<String, FocusHandle>>,
+    pub(crate) online_invalid_plugins: usize,
     pub(crate) download_dir_picking: bool,
     pub(crate) playlist_name_input: Entity<TextInput>,
     pub(crate) update_url_input: Entity<TextInput>,
@@ -471,6 +487,7 @@ impl TuneUnsealApp {
             online_settings_expanded: false,
             online_errors_expanded: None,
             online_focus_handles: RefCell::new(BTreeMap::new()),
+            online_invalid_plugins: count_invalid_online_plugins(&plugins),
             download_dir_picking: false,
             playlist_name_input,
             update_url_input,
@@ -728,10 +745,12 @@ impl TuneUnsealApp {
     }
 
     /// Expanding the online-search settings panel is runtime-only and resets
-    /// whenever the user leaves the online search page.
+    /// whenever the user leaves the online search page. Cached page focus
+    /// handles are also dropped on leave since the page remounts controls.
     fn sync_online_page_runtime(&mut self) {
         if self.view != View::OnlineSearch {
             self.online_settings_expanded = false;
+            self.online_focus_handles.borrow_mut().clear();
         }
     }
 
@@ -873,6 +892,18 @@ impl TuneUnsealApp {
         handle
     }
 
+    /// Drop cached focus handles for sources/rows no longer present after a
+    /// new search generation replaces the preview or final results.
+    fn prune_online_focus_handles(&mut self) {
+        let source_ids = self.online_plugin_ids();
+        let mut track_keys: Vec<String> = Vec::new();
+        track_keys.extend(self.online_preview.iter().map(OnlineTrack::key));
+        track_keys.extend(self.online_results.iter().map(OnlineTrack::key));
+        self.online_focus_handles
+            .borrow_mut()
+            .retain(|key, _| online_focus_handle_retained(key, &source_ids, &track_keys));
+    }
+
     fn online_focus_order_input(&self) -> OnlineFocusOrderInput {
         let plugin_ready = self.online_plugin_availability_state()
             == OnlinePluginAvailability::Ready;
@@ -894,11 +925,8 @@ impl TuneUnsealApp {
         );
         let (no_link, trial) = online::online_hidden_counts(&self.online_results);
         let hidden_total = no_link + trial;
-        let playable_total = self
-            .online_results
-            .iter()
-            .filter(|track| track.playable)
-            .count();
+        let playable_total =
+            online_playable_total(self.online_searching, &self.online_preview, &self.online_results);
         let all_failed = online_all_sources_failed(
             playable_total,
             self.online_errors.len(),
@@ -1037,40 +1065,60 @@ impl TuneUnsealApp {
         let shift = modifiers.shift;
         let key = event.keystroke.key.to_ascii_lowercase();
         let text_focused = self.text_input_focused(window, cx);
-        if self.view == View::OnlineSearch && self.modal.is_none() {
-            if key == "tab" && !ctrl && !alt {
-                self.online_focus_next(shift, window, cx);
+        let online_page_active = self.view == View::OnlineSearch && self.modal.is_none();
+        let (query_focused, query_composing, filter_focused, online_control_focused) =
+            if online_page_active {
+                let query_focused = self
+                    .online_query_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window);
+                let query_composing = self.online_query_input.read(cx).is_composing();
+                let filter_focused = self
+                    .online_filter_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window);
+                let online_control_focused = !text_focused
+                    && is_activation_key(&key)
+                    && !ctrl
+                    && !alt
+                    && !shift
+                    && self.online_control_focus_claim(window, cx);
+                (
+                    query_focused,
+                    query_composing,
+                    filter_focused,
+                    online_control_focused,
+                )
+            } else {
+                (false, false, false, false)
+            };
+        let online_action = online_key_action(&OnlineKeyInput {
+            on_online_page: online_page_active,
+            modal_open: self.modal.is_some(),
+            key: key.clone(),
+            ctrl,
+            alt,
+            shift,
+            text_focused,
+            query_focused,
+            filter_focused,
+            query_composing,
+            online_control_focused,
+        });
+        match online_action {
+            OnlineKeyAction::TabFocus { backwards } => {
+                self.online_focus_next(backwards, window, cx);
                 return;
             }
-            if text_focused {
-                if key == "enter" && !ctrl && !alt {
-                    let query_focused = self
-                        .online_query_input
-                        .read(cx)
-                        .focus_handle(cx)
-                        .is_focused(window);
-                    let filter_focused = self
-                        .online_filter_input
-                        .read(cx)
-                        .focus_handle(cx)
-                        .is_focused(window);
-                    if query_focused {
-                        // Enter during IME composition confirms the candidate only.
-                        if !self.online_query_input.read(cx).is_composing() {
-                            self.start_online_search(window, cx);
-                        }
-                        return;
-                    }
-                    if filter_focused {
-                        // Filtering is live; Enter never searches or moves focus.
-                        return;
-                    }
-                }
-            } else if is_activation_key(&key) && !ctrl && !alt && !shift {
-                if self.online_control_focus_claim(window, cx) {
-                    return;
-                }
+            OnlineKeyAction::StartSearch => {
+                // Enter during IME composition confirms the candidate only.
+                self.start_online_search(window, cx);
+                return;
             }
+            OnlineKeyAction::Suppress => return,
+            OnlineKeyAction::FallThrough => {}
         }
         let Some(shortcut) = resolve_shortcut(
             &event.keystroke.key,
@@ -1117,10 +1165,13 @@ impl TuneUnsealApp {
             }
             Shortcut::FocusSearch => {
                 if self.ui_mode.mode() == UiMode::Normal {
-                    let handle = if self.view == View::OnlineSearch {
-                        self.online_query_input.read(cx).focus_handle(cx)
-                    } else {
-                        self.search_input.read(cx).focus_handle(cx)
+                    let handle = match focus_search_target(self.view == View::OnlineSearch) {
+                        FocusSearchTarget::OnlineQuery => {
+                            self.online_query_input.read(cx).focus_handle(cx)
+                        }
+                        FocusSearchTarget::GlobalSearch => {
+                            self.search_input.read(cx).focus_handle(cx)
+                        }
                     };
                     window.focus(&handle, cx);
                 }
@@ -1970,12 +2021,11 @@ impl TuneUnsealApp {
             .filter_map(|plugin| plugin.manifest.as_ref())
             .filter(|manifest| manifest.has_capability(CAPABILITY_ONLINE_SEARCH))
             .count();
-        let invalid_online = self
-            .plugins
-            .iter()
-            .filter(|plugin| !plugin.is_valid())
-            .count();
-        online_plugin_availability(valid_enabled, installed_online, invalid_online)
+        online_plugin_availability(
+            valid_enabled,
+            installed_online,
+            self.online_invalid_plugins,
+        )
     }
 
     pub(crate) fn online_plugin_ids(&self) -> Vec<String> {
@@ -2013,12 +2063,14 @@ impl TuneUnsealApp {
         self.online_selected_tracks.clear();
         self.online_download_states.clear();
         self.online_errors_expanded = None;
+        self.prune_online_focus_handles();
     }
 
     fn refresh_plugins(&mut self, cx: &mut Context<Self>) {
         let old_ids = self.online_plugin_ids();
         let manager = PluginManager::new(self.store.data_dir());
         self.plugins = manager.scan(&self.settings);
+        self.online_invalid_plugins = count_invalid_online_plugins(&self.plugins);
         let new_ids = self.online_plugin_ids();
         if old_ids != new_ids {
             self.invalidate_online_search_state();
@@ -3043,6 +3095,7 @@ impl TuneUnsealApp {
         self.online_selected_tracks.clear();
         self.online_download_states.clear();
         self.online_errors_expanded = None;
+        self.prune_online_focus_handles();
         let options = OnlineSearchOptions {
             sources,
             query: query.clone(),
@@ -4149,6 +4202,7 @@ impl TuneUnsealApp {
                 self.online_preview.clear();
                 self.online_results = result.tracks;
                 self.online_errors = result.errors;
+                self.prune_online_focus_handles();
             }
             AppEvent::OnlineAudioReady {
                 search_id,
