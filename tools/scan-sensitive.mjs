@@ -246,6 +246,26 @@ function sanitizeSnippet(text) {
     .slice(0, 200);
 }
 
+// Compressed/archive containers hold high-entropy bytes; running text regexes
+// over them produces random false positives (e.g. four ASCII letters inside a
+// gzip stream). Their extracted payloads are scanned separately by the
+// platform jobs (target/release/tuneunseal[.exe], target/package/*), while
+// compressed containers are still checked by file name and verified by the
+// platform/compliance checks.
+function isCompressedContainer(displayRel, raw) {
+  const base = displayRel.split('/').pop() ?? displayRel;
+  if (/\.(?:tar\.gz|tgz|gz|xz|bz2|zip|deb|rpm|dmg|7z)$/i.test(base)) return true;
+  if (/^TuneUnseal-.+-Setup\.exe$/i.test(base)) return true;
+  if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) return true;
+  if (raw.length >= 4 && raw[0] === 0x50 && raw[1] === 0x4b && raw[2] === 0x03 && raw[3] === 0x04) return true;
+  if (raw.length >= 8 && raw.subarray(0, 8).toString('latin1') === '!<arch>\n') return true;
+  if (raw.length >= 6 && raw.subarray(0, 6).equals(Buffer.from([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]))) return true;
+  if (raw.length >= 3 && raw.subarray(0, 3).toString('latin1') === 'BZh') return true;
+  if (raw.length >= 6 && raw.subarray(0, 6).equals(Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]))) return true;
+  if (raw.length >= 512 && raw.subarray(raw.length - 512, raw.length - 508).toString('latin1') === 'koly') return true;
+  return false;
+}
+
 function scanArtifacts(targets) {
   const violations = [];
   let fileCount = 0;
@@ -266,6 +286,7 @@ function scanArtifacts(targets) {
     fileCount += 1;
     checkFileName(displayRel, violations, { file: displayRel });
     const raw = fs.readFileSync(abs);
+    if (isCompressedContainer(displayRel, raw)) return;
     const text = raw.toString('utf8');
     for (const rule of binaryRules) {
       if (rule.allow && rule.allow(displayRel)) continue;
