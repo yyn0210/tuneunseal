@@ -917,6 +917,13 @@ pub struct OnlineRowBadge {
     pub tone: OnlineBadgeTone,
 }
 
+/// Horizontal gap between the online result title text and its inline badges.
+pub const ONLINE_ROW_TITLE_BADGE_GAP: f32 = 6.0;
+/// Horizontal gap between adjacent inline status badges.
+pub const ONLINE_ROW_BADGE_GAP: f32 = 4.0;
+/// Maximum number of inline status badges shown after a result title.
+pub const ONLINE_ROW_MAX_BADGES: usize = 2;
+
 /// Up to two inline status badges in priority order.
 pub fn online_row_badges(
     downloading_audio: bool,
@@ -926,7 +933,7 @@ pub fn online_row_badges(
 ) -> Vec<OnlineRowBadge> {
     let mut badges = Vec::new();
     let mut push = |text: &str, tone: OnlineBadgeTone| {
-        if badges.len() < 2 {
+        if badges.len() < ONLINE_ROW_MAX_BADGES {
             badges.push(OnlineRowBadge {
                 text: text.to_string(),
                 tone,

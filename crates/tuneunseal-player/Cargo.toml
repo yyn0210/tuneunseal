@@ -6,7 +6,7 @@ license.workspace = true
 license-file.workspace = true
 
 [dependencies]
-tuneunseal-core = { path = "../tuneunseal-core", version = "0.7.0" }
+tuneunseal-core = { path = "../tuneunseal-core", version = "0.7.1" }
 rodio.workspace = true
 rustfft.workspace = true
 

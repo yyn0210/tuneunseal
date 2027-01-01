@@ -926,11 +926,11 @@ impl TuneUnsealApp {
         let mut title_row = div()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(ONLINE_ROW_TITLE_BADGE_GAP))
             .min_w(px(0.))
             .child(
                 div()
-                    .flex_1()
+                    .flex_initial()
                     .min_w(px(0.))
                     .truncate()
                     .text_size(px(13.5))
@@ -942,7 +942,7 @@ impl TuneUnsealApp {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(ONLINE_ROW_BADGE_GAP))
                 .children(
                     badges
                         .iter()

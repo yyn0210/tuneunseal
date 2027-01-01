@@ -4,7 +4,7 @@
 
 ## 共享约定
 
-- **版本号唯一来源**：根 `Cargo.toml` 的 `[workspace.package].version`（当前 `0.7.0`；支持 `x.y.z` 与 semver 预发布 `x.y.z-<prerelease>`）。打包脚本启动时调用 `packaging/check-version.sh`（Windows 为 `packaging/check-version.ps1`）校验它与以下位置一致，不一致会输出中文错误并以非 0 退出：
+- **版本号唯一来源**：根 `Cargo.toml` 的 `[workspace.package].version`（当前 `0.7.1`；支持 `x.y.z` 与 semver 预发布 `x.y.z-<prerelease>`）。打包脚本启动时调用 `packaging/check-version.sh`（Windows 为 `packaging/check-version.ps1`）校验它与以下位置一致，不一致会输出中文错误并以非 0 退出：
   - `crates/tuneunseal-core/src/model.rs` 的 `APP_VERSION` 与 `APP_USER_AGENT`；
   - `crates/tuneunseal-app/src/cli.rs` 的 `HELP_TEXT`；
   - `crates/tuneunseal-app/tests/cli_tests.rs` 的版本断言；
@@ -63,8 +63,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File packaging\verify-windows.ps1
 也可手工执行：
 
 ```powershell
-Start-Process .\dist\TuneUnseal-0.7.0-Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
-& "$env:LOCALAPPDATA\Programs\TuneUnseal\tuneunseal.exe" --version   # tuneunseal 0.7.0
+Start-Process .\dist\TuneUnseal-0.7.1-Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+& "$env:LOCALAPPDATA\Programs\TuneUnseal\tuneunseal.exe" --version   # tuneunseal 0.7.1
 & "$env:LOCALAPPDATA\Programs\TuneUnseal\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
@@ -112,7 +112,7 @@ sudo ./packaging/verify-linux.sh --install   # 额外实际安装 .deb、执行 
 **安装与卸载**：
 
 ```bash
-sudo apt-get install -y ./dist/TuneUnseal-0.7.0-linux-x86_64.deb
+sudo apt-get install -y ./dist/TuneUnseal-0.7.1-linux-x86_64.deb
 tuneunseal --version
 sudo apt-get remove -y tuneunseal
 ```

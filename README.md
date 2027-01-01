@@ -136,7 +136,7 @@ Windows **release** 产物 `target\release\tuneunseal.exe` 使用 Windows GUI �
 
 仓库提供 Windows / Linux / macOS 三平台安装包生成脚本与 GitHub Actions 工作流，完整说明见 [`docs/packaging.md`](docs/packaging.md)，发布前检查清单见 [`docs/release-checklist.md`](docs/release-checklist.md)。三平台安装包均随包附带根目录 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md`、`PRIVACY.md`、`TERMS.md`、`COPYRIGHT.md`、`TAKEDOWN.md`、`SECURITY.md` 以及 CycloneDX SBOM（`tuneunseal-sbom-<version>.cdx.json`），并在 CI 通过必需合规文件检查、`verify-*` 随包内容断言、`python tools/generate_third_party_notices.py --check`、`cargo-deny` 许可证策略与合规扫描。
 
-- **版本来源**：所有打包版本号取自根 `Cargo.toml` 的 `[workspace.package].version`（当前 `0.7.0`，支持 `x.y.z` 与 semver 预发布 `x.y.z-<prerelease>`）；脚本启动时校验 `crates/tuneunseal-core/src/model.rs`（`APP_VERSION`/`APP_USER_AGENT`）、`crates/tuneunseal-app/src/cli.rs`（`HELP_TEXT`）、`crates/tuneunseal-app/tests/cli_tests.rs`、`Cargo.lock` 中 workspace 包版本（打包用 `--locked`，修改版本后需运行 `cargo update --workspace --offline` 同步）与 release 二进制 `tuneunseal --version`，不一致时输出中文错误并以非 0 退出。发布新版本时需同时修改这些位置。
+- **版本来源**：所有打包版本号取自根 `Cargo.toml` 的 `[workspace.package].version`（当前 `0.7.1`，支持 `x.y.z` 与 semver 预发布 `x.y.z-<prerelease>`）；脚本启动时校验 `crates/tuneunseal-core/src/model.rs`（`APP_VERSION`/`APP_USER_AGENT`）、`crates/tuneunseal-app/src/cli.rs`（`HELP_TEXT`）、`crates/tuneunseal-app/tests/cli_tests.rs`、`Cargo.lock` 中 workspace 包版本（打包用 `--locked`，修改版本后需运行 `cargo update --workspace --offline` 同步）与 release 二进制 `tuneunseal --version`，不一致时输出中文错误并以非 0 退出。发布新版本时需同时修改这些位置。
 - **共享资源**：`packaging/assets/` 中图标由现有 `crates/tuneunseal-app/assets/tray.ico` 的最大 32×32 帧转换生成（多尺寸 `.ico`、`.icns`、hicolor PNG 16–256），可用 `packaging/assets/generate-icons.py` 复现（说明见 `packaging/assets/README.md`），保持 `TuneUnseal` 名称与现有品牌视觉；另有 `packaging/linux/tuneunseal.desktop`、`packaging/macos/Info.plist` 模板与 `packaging/windows/tuneunseal.iss`。
 - **产物目录与命名**（`dist/` 已忽略，不提交二进制）：
   - Windows：`TuneUnseal-<version>-Setup.exe`
@@ -156,8 +156,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File packaging\verify-windows.ps1
 安装包按用户安装到 `%LOCALAPPDATA%\Programs\TuneUnseal`（无需管理员/UAC），创建开始菜单快捷方式、可选桌面快捷方式、卸载程序与“应用和功能”条目；`build-windows.ps1` 在打包前校验 release 二进制的 PE 子系统为 `2`（Windows GUI），`verify-windows.ps1` 也会校验 `target\release\tuneunseal.exe`（存在时）与安装后的 `tuneunseal.exe` 均为 `Subsystem=2`，防回归为控制台子系统；版本校验通过管道捕获 `--version 2>&1` 输出，兼容 GUI 子系统进程。`verify-windows.ps1` 会校验安装包 `ProductVersion`/`FileVersion`：稳定版等于 workspace 版本，预发布版为数值核心版本（如 `0.2.0`）。卸载清理安装目录、快捷方式与卸载注册项，不删除 `%LOCALAPPDATA%\TuneUnseal\TuneUnseal\data`（设置/曲库）、`%LOCALAPPDATA%\TuneUnseal\TuneUnseal\cache`（封面/更新缓存）。手工静默验证：
 
 ```powershell
-Start-Process .\dist\TuneUnseal-0.7.0-Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=desktopicon' -Wait
-& "$env:LOCALAPPDATA\Programs\TuneUnseal\tuneunseal.exe" --version   # tuneunseal 0.7.0
+Start-Process .\dist\TuneUnseal-0.7.1-Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=desktopicon' -Wait
+& "$env:LOCALAPPDATA\Programs\TuneUnseal\tuneunseal.exe" --version   # tuneunseal 0.7.1
 & "$env:LOCALAPPDATA\Programs\TuneUnseal\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
@@ -171,7 +171,7 @@ Start-Process .\dist\TuneUnseal-0.7.0-Setup.exe -ArgumentList '/VERYSILENT','/SU
 ./packaging/build-linux.sh
 ./packaging/verify-linux.sh                   # 结构、dpkg-deb、ldd、desktop-file-validate 与解包运行
 sudo ./packaging/verify-linux.sh --install    # 额外实际安装 .deb、执行 tuneunseal --version 后移除
-sudo apt-get install -y ./dist/TuneUnseal-0.7.0-linux-x86_64.deb
+sudo apt-get install -y ./dist/TuneUnseal-0.7.1-linux-x86_64.deb
 ```
 
 `.deb` 安装 `/usr/bin/tuneunseal`、`/usr/share/applications/tuneunseal.desktop`、hicolor 主题图标（16–256）与文档（`README.md`、`LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md`、`PRIVACY.md`、`TERMS.md`、`COPYRIGHT.md`、`TAKEDOWN.md`、`SECURITY.md`、`tuneunseal-sbom-<version>.cdx.json`、`copyright`）；`.tar.gz` 顶层为 `TuneUnseal-<version>/`，包含可执行 `tuneunseal`、README、上述全部合规文件与 SBOM、`.desktop` 与图标。`.desktop` 设置 `Exec=tuneunseal %U`、`Icon=tuneunseal`、`Categories=AudioVideo;Audio;Player;`、`StartupWMClass=tuneunseal`；应用在 `WindowOptions` 中设置 `app_id = "tuneunseal"`，对应 X11 `WM_CLASS` 与 Wayland app_id。`.deb` 的 `Version` 字段使用 Debian 形式版本：稳定版与 workspace 版本一致；预发布版将 `-<prerelease>` 映射为 `~<prerelease>`（如 `0.2.0-beta.1` → `0.2.0~beta.1`），保证 `dpkg` 排序正确，文件名与 `tuneunseal --version` 仍为完整版本。`.deb` 的 `Depends` 仅来自直接链接库，GPUI 运行时通过 dlopen 使用的 Wayland/Vulkan/fontconfig/freetype 等运行库未列入 `Depends`（桌面发行版通常已预装，精简环境可手动安装 `libwayland-client0`、`libvulkan1`、`libfontconfig1`、`libfreetype6` 等，详见 `docs/packaging.md`）。CI 在 `ubuntu-22.04` 上执行安装与 CLI 校验，不做完整桌面 GUI 交互测试。
@@ -207,8 +207,8 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 2. **打 tag 并推送（仅构建校验）**：tag 必须严格等于 `v<workspace Cargo.toml 版本>`：
 
    ```bash
-   git tag v0.7.0
-   git push origin v0.7.0
+   git tag v0.7.1
+   git push origin v0.7.1
    ```
 
    推送 tag 只触发三平台构建、校验、SBOM 与合规扫描，不会发布 Release。若 tag 与版本不一致（例如 tag 为 `v0.2.1` 而版本仍为 `0.2.0`），`preflight` 会失败并输出中文错误，不会产出名称与内容不符的资产。
@@ -221,7 +221,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
    shasum -a 256 -c SHA256SUMS.txt    # macOS
    ```
 
-   Windows 可用 `Get-FileHash .\TuneUnseal-0.7.0-Setup.exe -Algorithm SHA256` 与 `SHA256SUMS.txt` 中对应摘要比对。
+   Windows 可用 `Get-FileHash .\TuneUnseal-0.7.1-Setup.exe -Algorithm SHA256` 与 `SHA256SUMS.txt` 中对应摘要比对。
 6. **预发布**：tag 为 semver 预发布（如 `v0.2.0-beta.1`）时 Release 自动标记为 `prerelease=true` 且 `make_latest=false`，不会占用正式最新版本；Windows 安装包 `ProductVersion`/`FileVersion` 版本资源（数值核心版本如 `0.2.0`）、macOS `CFBundleShortVersionString`/`CFBundleVersion` 与 Debian `Version` 字段按上文规则映射为数值/兼容形式，安装包文件名、显示版本与 `tuneunseal --version` 仍保留完整版本。
 7. **幂等与失败重跑**：同一 tag 重跑/补传会经 GraphQL 找回已有 Release（含 draft，空标题也不会错位）并复用，不产生重复 Release，标题会被刷新为 `TuneUnseal v<version>`。**draft 重跑**会重新上传全部资产（草稿未公开，`--clobber` 失败最多导致草稿缺资产，重跑可恢复）并复核后发布。**已发布 Release 重跑绝不使用 `--clobber`**：先分页列出并拒绝非预期残留资产（如遗留旧 dmg、`staging-*`/`backup-*`），再下载比较现有资产，未变化的不重传；变化/缺失资产先以含 run id、attempt 和随机后缀的唯一 `staging-*` 名称上传并下载校验，再通过资产改名把旧资产标为 `backup-*`、把新资产切为正式名称，全部复核通过后才删除旧备份；上传、改名或最终复核失败会自动删除本次新资产并把旧资产改回原名（改名/删除响应丢失会查询远端确认，回滚按 `backup-<token>-*` 对账，清理失败会如实提示残留 `staging-*`），原有资产字节与名称保持不变。已发布 Release 重跑不传 `make_latest`，避免重跑旧 tag 把仓库 latest 指针移回旧版本。Actions 运行失败后可在该运行页面选择“Re-run all jobs”，或在匹配 tag 上手动触发 `workflow_dispatch` 并设置 `publish=true`。
 8. **权限与安全**：顶层 `permissions: contents: read`，仅 `publish` job 为 `contents: write` 并绑定 `release` environment 人工审批，使用内置 `GITHUB_TOKEN`，不新增 secret，日志不打印 token；`publish` job 仅在 `workflow_dispatch`、`publish=true`、ref 为匹配 tag 且仓库为 `yyn0210/tuneunseal` 时运行，推送 tag 永远不会进入发布 job。

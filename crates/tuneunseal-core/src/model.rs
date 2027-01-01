@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "TuneUnseal";
-pub const APP_VERSION: &str = "0.7.0";
-pub const APP_USER_AGENT: &str = "TuneUnseal/0.7.0";
+pub const APP_VERSION: &str = "0.7.1";
+pub const APP_USER_AGENT: &str = "TuneUnseal/0.7.1";
 /// No built-in update endpoint is shipped. Users must explicitly configure an
 /// HTTPS update manifest URL (and enable checks), so the app never contacts a
 /// hard-coded update host by default.
