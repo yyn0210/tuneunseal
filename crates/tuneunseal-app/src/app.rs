@@ -188,6 +188,11 @@ pub struct TuneUnsealApp {
     pub(crate) online_settings_expanded: bool,
     pub(crate) online_errors_expanded: Option<bool>,
     pub(crate) online_focus_handles: RefCell<BTreeMap<String, FocusHandle>>,
+    /// Content-relative bounds of measured static online-search controls,
+    /// refreshed every prepaint so keyboard focus can reveal off-screen
+    /// controls without a per-frame layout query.
+    pub(crate) online_focus_rects:
+        std::rc::Rc<RefCell<BTreeMap<String, OnlineFocusRect>>>,
     pub(crate) online_invalid_plugins: usize,
     pub(crate) download_dir_picking: bool,
     pub(crate) playlist_name_input: Entity<TextInput>,
@@ -517,6 +522,7 @@ impl TuneUnsealApp {
             online_settings_expanded: false,
             online_errors_expanded: None,
             online_focus_handles: RefCell::new(BTreeMap::new()),
+            online_focus_rects: std::rc::Rc::new(RefCell::new(BTreeMap::new())),
             online_invalid_plugins: count_invalid_online_plugins(&plugins),
             download_dir_picking: false,
             playlist_name_input,
@@ -819,6 +825,7 @@ impl TuneUnsealApp {
         if self.view != View::OnlineSearch {
             self.online_settings_expanded = false;
             self.online_focus_handles.borrow_mut().clear();
+            self.online_focus_rects.borrow_mut().clear();
             // The sticky-header threshold is only valid while the online page
             // is mounted; drop it so other pages never reuse a stale height.
             self.online_top_block_height.set(0.0);
@@ -1079,44 +1086,75 @@ impl TuneUnsealApp {
         online_focus_order(&self.online_focus_order_input())
     }
 
-    /// Scroll a keyboard-focused virtualized online result row into the
-    /// visible band before focusing its control. Without this, Tab can reach
-    /// an unmounted row's cached focus handle, leaving GPUI without a dispatch
-    /// path (no focus ring, and subsequent key events are lost).
-    fn reveal_online_focus_row(&mut self, key: &str, rows: &[OnlineFocusRow]) -> bool {
-        if self.view != View::OnlineSearch || !should_virtualize_rows(rows.len()) {
+    /// Scroll the keyboard-focused online-search control into the visible
+    /// band below the sticky table header before focusing it. Static controls
+    /// (top block, state panels, table header) use their measured content
+    /// rect; result rows use the shared row layout for both the virtualized
+    /// (>100 rows) and fully rendered (<=100 rows) lists. Without this, Tab or
+    /// Shift+Tab can focus an off-screen or unmounted control, leaving the
+    /// focus ring out of view and (for unmounted virtual rows) losing the
+    /// dispatch path entirely.
+    fn reveal_online_focus_control(&mut self, key: &str, rows: &[OnlineFocusRow]) -> bool {
+        if self.view != View::OnlineSearch {
             return false;
         }
-        let Some(row_index) = online_focus_row_index(key, rows) else {
-            return false;
-        };
-        let row_heights: Vec<f32> = rows
-            .iter()
-            .map(|row| {
-                let failed = matches!(
-                    self.online_download_states.get(&row.track_key),
-                    Some(OnlineDownloadState::Failed(_))
-                );
-                online_row_height(failed)
-            })
-            .collect();
-        let layout = online_rows_layout(&row_heights, ONLINE_ROW_GAP, crate::theme::PAGE_PADDING_Y);
-        let measured_top = self.online_rows_top.get();
-        let rows_top = if measured_top.is_finite() {
-            measured_top
-        } else {
-            self.online_top_block_height.get() + ONLINE_TABLE_HEADER_HEIGHT + 8.0
-        };
         let model = self.scroll_model(ScrollRegion::Main);
         let viewport = OnlineRowViewport {
             scroll_offset: model.offset,
             max_offset: model.max_offset,
             viewport_height: model.viewport_height,
-            sticky_height: self.sticky_height_for(ScrollRegion::Main),
-            rows_top,
+            top_inset: online_focus_reveal_top_inset(
+                self.sticky_height_for(ScrollRegion::Main),
+                model.offset > 0.5,
+            ),
+            rows_top: self.online_rows_top.get(),
         };
-        let Some(target) = online_reveal_row_offset(viewport, &layout, &row_heights, row_index)
-        else {
+        let target = match online_focus_reveal_kind(key, rows) {
+            OnlineFocusRevealKind::Row(row_index) => {
+                let row_heights: Vec<f32> = rows
+                    .iter()
+                    .map(|row| {
+                        let failed = matches!(
+                            self.online_download_states.get(&row.track_key),
+                            Some(OnlineDownloadState::Failed(_))
+                        );
+                        online_row_height(failed)
+                    })
+                    .collect();
+                let layout =
+                    online_rows_layout(&row_heights, ONLINE_ROW_GAP, crate::theme::PAGE_PADDING_Y);
+                let measured_top = self.online_rows_top.get();
+                let rows_top = if measured_top.is_finite() {
+                    measured_top
+                } else {
+                    self.online_top_block_height.get() + ONLINE_TABLE_HEADER_HEIGHT + 8.0
+                };
+                let viewport = OnlineRowViewport { rows_top, ..viewport };
+                online_reveal_row_offset(viewport, &layout, &row_heights, row_index)
+            }
+            OnlineFocusRevealKind::SelectAllHeader => {
+                // The pinned header stays visible at the top of the viewport;
+                // when it is not pinned the header sits right after the top
+                // block, above the rows area.
+                if self.online_table_is_pinned() {
+                    None
+                } else {
+                    let top = self.online_top_block_height.get();
+                    (top.is_finite() && top >= 0.0)
+                        .then(|| online_reveal_rect_offset(viewport, top, ONLINE_TABLE_HEADER_HEIGHT))
+                        .flatten()
+                }
+            }
+            OnlineFocusRevealKind::StaticControl => {
+                let rect = self
+                    .online_focus_rects
+                    .borrow()
+                    .get(key)
+                    .copied();
+                rect.and_then(|rect| online_reveal_rect_offset(viewport, rect.top, rect.height))
+            }
+        };
+        let Some(target) = target else {
             return false;
         };
         if (target - model.offset).abs() <= 0.5 {
@@ -1150,7 +1188,7 @@ impl TuneUnsealApp {
             return;
         };
         let next_key = keys[next].clone();
-        self.reveal_online_focus_row(&next_key, &input.rows);
+        self.reveal_online_focus_control(&next_key, &input.rows);
         window.focus(&handles[next], cx);
         cx.notify();
     }
@@ -1166,8 +1204,9 @@ impl TuneUnsealApp {
     }
 
     /// Whether focus currently sits on an online-search control in the active
-    /// Tab order. Enter/Space on such a control is handled by GPUI's synthesized
-    /// click; returning true here only blocks global Space/Enter shortcuts.
+    /// Tab order. Each control claims Enter/Space in its capture handler; this
+    /// root-level check remains a fallback that keeps global Space/Enter
+    /// shortcuts from firing while a control has focus.
     fn online_control_focus_claim(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.view != View::OnlineSearch {
             return false;
@@ -2210,6 +2249,7 @@ impl TuneUnsealApp {
         self.reset_main_scroll_to_top(Some(ScrollMemoryKey::OnlineSearch));
         self.online_top_block_height.set(0.0);
         self.online_rows_top.set(f32::NAN);
+        self.online_focus_rects.borrow_mut().clear();
         self.prune_online_focus_handles();
     }
 
@@ -3246,6 +3286,7 @@ impl TuneUnsealApp {
         self.online_selected_tracks.clear();
         self.online_download_states.clear();
         self.online_errors_expanded = None;
+        self.online_focus_rects.borrow_mut().clear();
         self.prune_online_focus_handles();
         let options = OnlineSearchOptions {
             sources,

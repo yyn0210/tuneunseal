@@ -5,8 +5,8 @@
 
 ## 0. 生成基准
 
-- 工作区版本：`0.6.2`（根 `Cargo.toml`）
-- 锁定文件：`Cargo.lock`（SHA-256：`6d25356339384e330982913f07e6c076e9ab5cdf5afd3083881036772e5b5a98`）
+- 工作区版本：`0.7.0`（根 `Cargo.toml`）
+- 锁定文件：`Cargo.lock`（SHA-256：`228e9e9f051a655d758bba445898668d82a32e3d2c8c76195558c8389c67bd3d`）
 - 第三方包总数：**784**（crates.io registry 包 783 个 + 本仓库 `vendor/gpui_platform_windows` 1 个）
 - 生成方式：`python tools/generate_third_party_notices.py`（读取 `cargo metadata --format-version 1 --offline --locked`、本地 cargo registry 中的随包 LICENSE/NOTICE 文件，以及 SPDX 标准许可证文本）。请勿手工编辑本文件；依赖变化后重新生成并在 code review 中审阅 diff。
 

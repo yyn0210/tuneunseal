@@ -462,6 +462,42 @@ pub fn online_key_action(input: &OnlineKeyInput) -> OnlineKeyAction {
     OnlineKeyAction::FallThrough
 }
 
+/// What a focused online-search control should do with a key down event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnlineActivationDecision {
+    /// The key does not belong to keyboard activation; let it bubble.
+    Pass,
+    /// Claim the activation key without running the action (disabled control
+    /// or auto-repeat), preventing GPUI's synthesized click and global
+    /// shortcuts from firing.
+    Suppress,
+    /// Run the focused control's click action exactly once.
+    Activate,
+}
+
+/// Decide how a focused online-search control handles Enter/Space.
+///
+/// Only an unmodified, non-held Enter/Space activates an enabled control.
+/// Modified keys pass through to global shortcuts; disabled controls and key
+/// repeats are claimed but do nothing.
+pub fn online_activation_decision(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    is_held: bool,
+    enabled: bool,
+) -> OnlineActivationDecision {
+    if !is_activation_key(key) || ctrl || alt || shift {
+        return OnlineActivationDecision::Pass;
+    }
+    if !enabled || is_held {
+        OnlineActivationDecision::Suppress
+    } else {
+        OnlineActivationDecision::Activate
+    }
+}
+
 /// Format an epoch timestamp (milliseconds) as `YYYY-MM-DD HH:MM:SS UTC`.
 pub fn format_audit_ts(ms: u64) -> String {
     let total_secs = ms / 1000;
@@ -2022,13 +2058,130 @@ pub struct OnlineRowViewport {
     pub scroll_offset: f32,
     pub max_offset: f32,
     pub viewport_height: f32,
-    pub sticky_height: f32,
+    /// Height of the viewport top band covered by a pinned header or the top
+    /// scroll shadow; revealed controls must clear this band.
+    pub top_inset: f32,
     pub rows_top: f32,
 }
 
+/// Content-relative bounds of a measured online-search control, covering its
+/// full outer focus ring (not just the padding box the measurement canvas
+/// occupies inside a 1px-bordered control).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OnlineFocusRect {
+    pub top: f32,
+    pub height: f32,
+}
+
+/// Width of the 1px focus-ring border inside each measured control's outer
+/// bounds. The measurement canvas lives in the parent's padding box, which is
+/// inset by this width on every side.
+pub const ONLINE_FOCUS_BORDER_WIDTH: f32 = 1.0;
+
+/// Extra 1px outer focus ring drawn outside enabled primary accent buttons
+/// so `accent_border` remains distinguishable from the accent fill.
+pub const ONLINE_PRIMARY_FOCUS_RING_OUTSET: f32 = 1.0;
+
+/// Expand a padding-box measurement into the control's full outer focus
+/// bounds: its 1px border box plus any out-of-box accent focus ring.
+pub fn online_focus_outer_rect(
+    padding_top: f32,
+    padding_height: f32,
+    outer_ring_outset: f32,
+) -> OnlineFocusRect {
+    let outer_ring = if outer_ring_outset.is_finite() {
+        outer_ring_outset.max(0.0)
+    } else {
+        0.0
+    };
+    let outset = ONLINE_FOCUS_BORDER_WIDTH + outer_ring;
+    OnlineFocusRect {
+        top: padding_top - outset,
+        height: padding_height.max(0.0) + outset * 2.0,
+    }
+}
+
+/// Top band of the main scroll viewport that overlays content when the page
+/// is scrolled: a pinned header keeps its full sticky height, while a flow
+/// viewport without a sticky header is covered by the 6px top scroll shadow.
+pub fn online_focus_reveal_top_inset(sticky_height: f32, scrolled: bool) -> f32 {
+    if sticky_height.is_finite() && sticky_height > 0.0 {
+        sticky_height
+    } else if scrolled {
+        STICKY_SHADOW_HEIGHT
+    } else {
+        0.0
+    }
+}
+
+/// Which scroll strategy reveals a focused online-search control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnlineFocusRevealKind {
+    /// A result row identified by its index in the current visible rows.
+    Row(usize),
+    /// The select-all checkbox inside the result table header.
+    SelectAllHeader,
+    /// A static control in the page top block or a state panel; its geometry
+    /// comes from the measured anchor rect.
+    StaticControl,
+}
+
+/// Resolve how a focus key in the online Tab order is revealed.
+pub fn online_focus_reveal_kind(
+    key: &str,
+    rows: &[OnlineFocusRow],
+) -> OnlineFocusRevealKind {
+    if let Some(row_index) = online_focus_row_index(key, rows) {
+        OnlineFocusRevealKind::Row(row_index)
+    } else if key == ONLINE_FOCUS_SELECT_ALL {
+        OnlineFocusRevealKind::SelectAllHeader
+    } else {
+        OnlineFocusRevealKind::StaticControl
+    }
+}
+
+/// Compute the minimal clamped scroll offset that brings an arbitrary content
+/// rect `(absolute_top, height)` into the viewport's visible band below the
+/// top inset (pinned header or top scroll shadow). Returns `None` when the
+/// rect is already fully visible or the geometry is unusable.
+pub fn online_reveal_rect_offset(
+    viewport: OnlineRowViewport,
+    absolute_top: f32,
+    height: f32,
+) -> Option<f32> {
+    if !absolute_top.is_finite()
+        || !height.is_finite()
+        || !viewport.scroll_offset.is_finite()
+        || !viewport.max_offset.is_finite()
+        || !viewport.viewport_height.is_finite()
+        || viewport.viewport_height <= 0.5
+    {
+        return None;
+    }
+    let top_inset = if viewport.top_inset.is_finite() {
+        viewport.top_inset.max(0.0)
+    } else {
+        0.0
+    };
+    let absolute_bottom = absolute_top + height.max(0.0);
+    let visible_top = viewport.scroll_offset + top_inset;
+    let visible_bottom = viewport.scroll_offset + viewport.viewport_height;
+    if absolute_top >= visible_top && absolute_bottom <= visible_bottom {
+        return None;
+    }
+    let target = if absolute_top < visible_top {
+        absolute_top - top_inset
+    } else {
+        absolute_bottom - viewport.viewport_height
+    };
+    let max_offset = viewport.max_offset.max(0.0);
+    Some(target.clamp(0.0, max_offset))
+}
+
 /// Compute the minimal clamped scroll offset that reveals `row_index` inside
-/// the viewport's visible band (below the sticky result header). Returns `None`
-/// when the row is already fully visible or the geometry is unusable.
+/// the viewport's visible band (below the pinned result header or top shadow).
+/// Returns `None` when the row is already fully visible or the geometry is
+/// unusable.
 pub fn online_reveal_row_offset(
     viewport: OnlineRowViewport,
     layout: &OnlineVirtualLayout,
@@ -2037,35 +2190,10 @@ pub fn online_reveal_row_offset(
 ) -> Option<f32> {
     let height = *row_heights.get(row_index)?;
     let relative_top = *layout.tops.get(row_index)?;
-    if !height.is_finite()
-        || !relative_top.is_finite()
-        || !viewport.scroll_offset.is_finite()
-        || !viewport.max_offset.is_finite()
-        || !viewport.viewport_height.is_finite()
-        || !viewport.rows_top.is_finite()
-        || viewport.viewport_height <= 0.5
-    {
+    if !viewport.rows_top.is_finite() {
         return None;
     }
-    let sticky = if viewport.sticky_height.is_finite() {
-        viewport.sticky_height.max(0.0)
-    } else {
-        0.0
-    };
-    let absolute_top = viewport.rows_top + relative_top;
-    let absolute_bottom = absolute_top + height.max(0.0);
-    let visible_top = viewport.scroll_offset + sticky;
-    let visible_bottom = viewport.scroll_offset + viewport.viewport_height;
-    if absolute_top >= visible_top && absolute_bottom <= visible_bottom {
-        return None;
-    }
-    let target = if absolute_top < visible_top {
-        absolute_top - sticky
-    } else {
-        absolute_bottom - viewport.viewport_height
-    };
-    let max_offset = viewport.max_offset.max(0.0);
-    Some(target.clamp(0.0, max_offset))
+    online_reveal_rect_offset(viewport, viewport.rows_top + relative_top, height)
 }
 
 /// Indices of the online result rows that must be mounted for a virtualized
@@ -2279,6 +2407,49 @@ mod tests {
         );
         // A focused text input blocks Ctrl+F from becoming a global shortcut.
         assert_eq!(resolve_shortcut("f", true, false, false, true), None);
+    }
+
+    #[test]
+    fn online_activation_decision_claims_enter_and_space_once() {
+        use OnlineActivationDecision::{Activate, Pass, Suppress};
+        for key in ["enter", "Enter", "space", "Space"] {
+            assert_eq!(
+                online_activation_decision(key, false, false, false, false, true),
+                Activate,
+                "{key} should activate an enabled focused control"
+            );
+            // Key repeat is claimed without running the action again.
+            assert_eq!(
+                online_activation_decision(key, false, false, false, true, true),
+                Suppress
+            );
+            // Disabled controls stay focusable but ignore activation.
+            assert_eq!(
+                online_activation_decision(key, false, false, false, false, false),
+                Suppress
+            );
+            // Modified keys are not activation keys.
+            assert_eq!(
+                online_activation_decision(key, true, false, false, false, true),
+                Pass
+            );
+            assert_eq!(
+                online_activation_decision(key, false, true, false, false, true),
+                Pass
+            );
+            assert_eq!(
+                online_activation_decision(key, false, false, true, false, true),
+                Pass
+            );
+        }
+        // Paging, Tab, Escape, typing keys, and empty keys are never claimed.
+        for key in ["tab", "pageup", "pagedown", "home", "end", "escape", "a", ""] {
+            assert_eq!(
+                online_activation_decision(key, false, false, false, false, true),
+                Pass,
+                "{key} must fall through"
+            );
+        }
     }
 
     #[test]
@@ -3445,7 +3616,7 @@ mod tests {
             scroll_offset: 0.0,
             max_offset,
             viewport_height,
-            sticky_height: 0.0,
+            top_inset: 0.0,
             rows_top,
         };
         let initial_range = online_visible_row_range(&heights, &layout, 0.0, viewport_height, 0.0);
@@ -3470,7 +3641,7 @@ mod tests {
         );
         let top = rows_top + layout.tops[target_row];
         let bottom = top + heights[target_row];
-        assert!(top >= viewport.scroll_offset + viewport.sticky_height);
+        assert!(top >= viewport.scroll_offset + viewport.top_inset);
         assert!(bottom <= viewport.scroll_offset + viewport.viewport_height + 0.001);
 
         let revealed_range = online_visible_row_range(
@@ -3527,7 +3698,7 @@ mod tests {
                     scroll_offset,
                     max_offset,
                     viewport_height,
-                    sticky_height: sticky,
+                    top_inset: sticky,
                     rows_top,
                 };
                 if let Some(target) =
@@ -3596,7 +3767,7 @@ mod tests {
             scroll_offset: offset,
             max_offset,
             viewport_height,
-            sticky_height: sticky,
+            top_inset: sticky,
             rows_top,
         };
         let row29_top = rows_top + layout.tops[29];
@@ -3667,7 +3838,7 @@ mod tests {
             scroll_offset: row30_offset,
             max_offset,
             viewport_height,
-            sticky_height: sticky,
+            top_inset: sticky,
             rows_top,
         };
         assert_eq!(
@@ -3790,7 +3961,7 @@ mod tests {
             scroll_offset: back_offset,
             max_offset,
             viewport_height,
-            sticky_height: sticky,
+            top_inset: sticky,
             rows_top,
         };
         let reveal = online_reveal_row_offset(viewport, &layout, &heights, focus_row);
@@ -3830,7 +4001,7 @@ mod tests {
             scroll_offset: 0.0,
             max_offset,
             viewport_height,
-            sticky_height: sticky,
+            top_inset: sticky,
             rows_top,
         };
         assert_eq!(online_reveal_row_offset(viewport, &layout, &heights, 0), None);
@@ -3878,6 +4049,275 @@ mod tests {
             ..viewport
         };
         assert_eq!(online_reveal_row_offset(nan_top, &layout, &heights, 1), None);
+    }
+
+    #[test]
+    fn online_reveal_rect_offset_reveals_static_controls_below_sticky_header() {
+        let viewport = OnlineRowViewport {
+            scroll_offset: 500.0,
+            max_offset: 1200.0,
+            viewport_height: 400.0,
+            top_inset: 32.0,
+            rows_top: 400.0,
+        };
+        // Off-screen control above the viewport aligns just below the sticky
+        // table header (context top 532).
+        assert_eq!(
+            online_reveal_rect_offset(viewport, 120.0, 40.0),
+            Some(88.0)
+        );
+        // A control partially covered by the sticky header is revealed too.
+        assert_eq!(
+            online_reveal_rect_offset(viewport, 510.0, 40.0),
+            Some(478.0)
+        );
+        // Off-screen control below the viewport aligns its bottom edge.
+        assert_eq!(
+            online_reveal_rect_offset(viewport, 1100.0, 40.0),
+            Some(740.0)
+        );
+        // Already fully visible controls do not scroll.
+        assert_eq!(online_reveal_rect_offset(viewport, 532.0, 40.0), None);
+        assert_eq!(online_reveal_rect_offset(viewport, 860.0, 40.0), None);
+        // Clamp to the scrollable range.
+        let short = OnlineRowViewport {
+            max_offset: 100.0,
+            ..viewport
+        };
+        assert_eq!(
+            online_reveal_rect_offset(short, 1100.0, 40.0),
+            Some(100.0)
+        );
+        assert_eq!(
+            online_reveal_rect_offset(short, 12.0, 40.0),
+            Some(0.0)
+        );
+        // Unusable geometry is ignored.
+        assert_eq!(
+            online_reveal_rect_offset(viewport, f32::NAN, 40.0),
+            None
+        );
+        assert_eq!(
+            online_reveal_rect_offset(viewport, 600.0, f32::NAN),
+            None
+        );
+        let zero = OnlineRowViewport {
+            viewport_height: 0.0,
+            ..viewport
+        };
+        assert_eq!(online_reveal_rect_offset(zero, 120.0, 40.0), None);
+    }
+
+    #[test]
+    fn online_focus_outer_rect_includes_border_box_and_accent_ring() {
+        // The measurement canvas lives in the padding box, inset 1px from the
+        // control's 1px border. Expand back to the border box so both border
+        // rows remain inside the revealed band.
+        let border_box = online_focus_outer_rect(1101.0, 32.0, 0.0);
+        assert_eq!(border_box, OnlineFocusRect { top: 1100.0, height: 34.0 });
+        let query = online_focus_outer_rect(42.0, 38.0, 0.0);
+        assert_eq!(query, OnlineFocusRect { top: 41.0, height: 40.0 });
+
+        // Primary accent buttons draw their outer 1px focus ring outside the
+        // border box, so their measurement reserves one more pixel per side.
+        let primary = online_focus_outer_rect(42.0, 38.0, ONLINE_PRIMARY_FOCUS_RING_OUTSET);
+        assert_eq!(primary, OnlineFocusRect { top: 40.0, height: 42.0 });
+        assert_eq!(
+            online_focus_outer_rect(42.0, 38.0, f32::NAN),
+            OnlineFocusRect { top: 41.0, height: 40.0 }
+        );
+    }
+
+    #[test]
+    fn online_focus_reveal_top_inset_tracks_sticky_header_and_flow_shadow() {
+        // Sticky table header behavior is unchanged whether scrolled or not.
+        assert_eq!(online_focus_reveal_top_inset(32.0, false), 32.0);
+        assert_eq!(online_focus_reveal_top_inset(32.0, true), 32.0);
+        // Flow viewports have no sticky header, but scroll_shadow_top paints
+        // over the first 6px of the viewport once the page is scrolled.
+        assert_eq!(
+            online_focus_reveal_top_inset(0.0, true),
+            STICKY_SHADOW_HEIGHT
+        );
+        assert_eq!(online_focus_reveal_top_inset(0.0, false), 0.0);
+        // Unusable sticky values fall back to the scroll-shadow band.
+        assert_eq!(
+            online_focus_reveal_top_inset(f32::NAN, true),
+            STICKY_SHADOW_HEIGHT
+        );
+        assert_eq!(online_focus_reveal_top_inset(-4.0, false), 0.0);
+    }
+
+    #[test]
+    fn online_reveal_rect_offset_clears_flow_shadow_and_keeps_rings_inside_viewport() {
+        let flow = OnlineRowViewport {
+            scroll_offset: 500.0,
+            max_offset: 1200.0,
+            viewport_height: 400.0,
+            top_inset: online_focus_reveal_top_inset(0.0, true),
+            rows_top: 400.0,
+        };
+        assert_eq!(flow.top_inset, STICKY_SHADOW_HEIGHT);
+
+        // Control above the viewport aligns below the 6px flow top shadow and
+        // is fully visible afterwards (no repeated reveal).
+        assert_eq!(online_reveal_rect_offset(flow, 120.0, 40.0), Some(114.0));
+        let revealed = OnlineRowViewport {
+            scroll_offset: 114.0,
+            ..flow
+        };
+        assert_eq!(online_reveal_rect_offset(revealed, 120.0, 40.0), None);
+        assert!(120.0 >= revealed.scroll_offset + revealed.top_inset);
+        assert!(160.0 <= revealed.scroll_offset + revealed.viewport_height);
+
+        // A control partially covered by the top shadow is revealed even though
+        // it is already inside the viewport.
+        assert_eq!(online_reveal_rect_offset(flow, 503.0, 40.0), Some(497.0));
+
+        // OBS-1: revealing downward must align the full border box, not the
+        // padding box inside the 1px focus-ring border. The naive padding-box
+        // target leaves the bottom border row one pixel outside the viewport.
+        let outer = online_focus_outer_rect(1101.0, 32.0, 0.0);
+        let naive = online_reveal_rect_offset(flow, 1101.0, 32.0).unwrap();
+        let target = online_reveal_rect_offset(flow, outer.top, outer.height).unwrap();
+        assert_eq!(naive, 733.0);
+        assert_eq!(target, 734.0);
+        assert!(outer.top + outer.height > naive + flow.viewport_height);
+        assert_eq!(
+            outer.top + outer.height,
+            target + flow.viewport_height
+        );
+
+        // A primary accent button reserves its 1px outer focus ring too.
+        let primary = online_focus_outer_rect(
+            1101.0,
+            32.0,
+            ONLINE_PRIMARY_FOCUS_RING_OUTSET,
+        );
+        assert_eq!(primary.top, 1099.0);
+        assert_eq!(primary.height, 36.0);
+        let primary_target =
+            online_reveal_rect_offset(flow, primary.top, primary.height).unwrap();
+        assert_eq!(primary_target, 735.0);
+        assert_eq!(
+            primary.top + primary.height,
+            primary_target + flow.viewport_height
+        );
+
+        // Max-scroll clamping keeps edge controls fully inside the viewport.
+        let short = OnlineRowViewport {
+            max_offset: 100.0,
+            ..flow
+        };
+        assert_eq!(
+            online_reveal_rect_offset(short, 466.0, 34.0),
+            Some(100.0)
+        );
+        assert_eq!(
+            online_reveal_rect_offset(short, 3.0, 40.0),
+            Some(0.0)
+        );
+        let top = OnlineRowViewport {
+            scroll_offset: 0.0,
+            max_offset: 100.0,
+            viewport_height: 400.0,
+            top_inset: online_focus_reveal_top_inset(0.0, false),
+            rows_top: 400.0,
+        };
+        assert_eq!(online_reveal_rect_offset(top, 3.0, 40.0), None);
+
+        // Sticky-header reveal keeps its existing 32px visible-band top.
+        let sticky = OnlineRowViewport {
+            top_inset: online_focus_reveal_top_inset(32.0, true),
+            ..flow
+        };
+        assert_eq!(online_reveal_rect_offset(sticky, 120.0, 40.0), Some(88.0));
+    }
+
+    #[test]
+    fn online_20_row_focus_walk_reveals_rows_and_wraps() {
+        let rows = online_focus_test_rows(20, true);
+        assert!(!should_virtualize_rows(rows.len()));
+        assert!(should_virtualize_rows(150));
+        let heights = vec![56.0; 20];
+        let layout = online_rows_layout(&heights, ONLINE_ROW_GAP, 24.0);
+        let order = online_virtual_focus_test_order(&rows);
+        assert_eq!(
+            online_focus_reveal_kind(ONLINE_FOCUS_QUERY, &rows),
+            OnlineFocusRevealKind::StaticControl
+        );
+        assert_eq!(
+            online_focus_reveal_kind(ONLINE_FOCUS_SELECT_ALL, &rows),
+            OnlineFocusRevealKind::SelectAllHeader
+        );
+        assert_eq!(
+            online_focus_reveal_kind(&online_focus_row_download_key(&rows[19].track_key), &rows),
+            OnlineFocusRevealKind::Row(19)
+        );
+
+        let rows_top = 400.0;
+        let viewport_height = 300.0;
+        let sticky = 32.0;
+        let max_offset = rows_top + layout.total_height - viewport_height;
+        let mut scroll_offset = 0.0f32;
+        let last_index = order
+            .iter()
+            .position(|key| key == &online_focus_row_download_key(&rows[19].track_key))
+            .unwrap();
+        let mut current_index = order
+            .iter()
+            .position(|key| key == ONLINE_FOCUS_QUERY)
+            .unwrap();
+        let mut scrolled_while_tabbing = false;
+        while current_index != last_index {
+            let next = online_focus_step_index(order.len(), Some(current_index), false).unwrap();
+            let key = &order[next];
+            if let OnlineFocusRevealKind::Row(row_index) =
+                online_focus_reveal_kind(key, &rows)
+            {
+                let viewport = OnlineRowViewport {
+                    scroll_offset,
+                    max_offset,
+                    viewport_height,
+                    top_inset: sticky,
+                    rows_top,
+                };
+                if let Some(target) =
+                    online_reveal_row_offset(viewport, &layout, &heights, row_index)
+                {
+                    assert!((target - scroll_offset).abs() > 0.5);
+                    scroll_offset = target;
+                    scrolled_while_tabbing = true;
+                }
+                let viewport = OnlineRowViewport {
+                    scroll_offset,
+                    ..viewport
+                };
+                assert_eq!(
+                    online_reveal_row_offset(viewport, &layout, &heights, row_index),
+                    None
+                );
+                let top = rows_top + layout.tops[row_index];
+                let bottom = top + heights[row_index];
+                assert!(top >= scroll_offset + sticky - 0.001);
+                assert!(bottom <= scroll_offset + viewport_height + 0.001);
+            }
+            current_index = next;
+        }
+        assert!(scrolled_while_tabbing);
+        assert!(scroll_offset > 0.0);
+
+        // Wrapping from the last row back to the first control is preserved.
+        let wrapped = online_focus_step_index(order.len(), Some(current_index), false).unwrap();
+        assert_eq!(order[wrapped], ONLINE_FOCUS_QUERY);
+        let first_row_check = online_focus_row_check_key(&rows[0].track_key);
+        let first_row_index = order.iter().position(|key| key == &first_row_check).unwrap();
+        let previous = online_focus_step_index(order.len(), Some(first_row_index), true).unwrap();
+        assert_eq!(order[previous], ONLINE_FOCUS_SELECT_ALL);
+        assert_eq!(
+            online_focus_reveal_kind(&order[previous], &rows),
+            OnlineFocusRevealKind::SelectAllHeader
+        );
     }
 
     #[test]

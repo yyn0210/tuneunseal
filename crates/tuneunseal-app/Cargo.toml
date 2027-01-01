@@ -10,8 +10,8 @@ name = "tuneunseal"
 path = "src/main.rs"
 
 [dependencies]
-tuneunseal-core = { path = "../tuneunseal-core", version = "0.6.2" }
-tuneunseal-player = { path = "../tuneunseal-player", version = "0.6.2" }
+tuneunseal-core = { path = "../tuneunseal-core", version = "0.7.0" }
+tuneunseal-player = { path = "../tuneunseal-player", version = "0.7.0" }
 gpui.workspace = true
 gpui_platform.workspace = true
 rfd.workspace = true

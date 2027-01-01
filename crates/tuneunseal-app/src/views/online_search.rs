@@ -8,14 +8,109 @@ use crate::views::scroll::MainScrollBackend;
 use crate::widgets::icon;
 use crate::widgets::scrollbar::{scroll_shadow_top, sticky_shadow_below};
 use gpui::{
-    canvas, div, prelude::*, px, rgba, AnyElement, Bounds, Context, CursorStyle, Div, Focusable,
-    FontWeight, MouseButton, MouseDownEvent, Pixels, Rgba, Role, ScrollEvent, SharedString,
-    Stateful, Toggled, Window,
+    canvas, div, prelude::*, px, rgba, AnyElement, Bounds, BoxShadow, ClickEvent, Context,
+    CursorStyle, Div, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
+    Rgba, Role, ScrollEvent, SharedString, Stateful, Toggled, Window,
 };
+use std::rc::Rc;
 use tuneunseal_core::download;
 use tuneunseal_core::online::{self, OnlineTrack};
 
 impl TuneUnsealApp {
+    // ------------------------------------------------------------------ keyboard activation & measurement
+
+    /// Measure a focused control's content-relative outer focus bounds during
+    /// prepaint so Tab/Shift+Tab can scroll it into the visible band before
+    /// focusing it. The canvas occupies the control's padding box (1px inside
+    /// its border), so the measured rect is expanded to the border box and any
+    /// out-of-box focus ring. Row controls use the row layout instead and skip
+    /// this extra element.
+    fn online_focus_measure(&self, key: &str) -> Option<AnyElement> {
+        self.online_focus_measure_with_outer_ring(key, 0.0)
+    }
+
+    fn online_focus_measure_with_outer_ring(
+        &self,
+        key: &str,
+        outer_ring_outset: f32,
+    ) -> Option<AnyElement> {
+        if online_row_focus_track_key(key).is_some() || key == ONLINE_FOCUS_SELECT_ALL {
+            return None;
+        }
+        Some(self.online_measure_focus_rect(key, outer_ring_outset))
+    }
+
+    fn online_measure_focus_rect(&self, key: &str, outer_ring_outset: f32) -> AnyElement {
+        let rects = self.online_focus_rects.clone();
+        let handle = self.main_scroll.clone();
+        let key = key.to_string();
+        canvas(
+            move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut gpui::App| {
+                let viewport_top = f32::from(handle.bounds().origin.y);
+                let scrolled = -f32::from(handle.offset().y);
+                let padding_top = f32::from(bounds.origin.y) - viewport_top + scrolled;
+                let padding_height = f32::from(bounds.size.height);
+                let rect = online_focus_outer_rect(
+                    padding_top,
+                    padding_height,
+                    outer_ring_outset,
+                );
+                rects.borrow_mut().insert(key.clone(), rect);
+            },
+            |_bounds: Bounds<Pixels>, _state: (), _window: &mut Window, _cx: &mut gpui::App| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .into_any_element()
+    }
+
+    /// Attach mouse click and explicit Enter/Space activation to a focusable
+    /// online-search control. GPUI's synthesized keyboard click depends on the
+    /// focused element's internal pending-press state and a stable focus
+    /// generation; claiming the key in the capture phase runs the same action
+    /// exactly once and prevents both a duplicate synthesized click and global
+    /// Space shortcuts from firing. Disabled controls and key repeats claim the
+    /// key without running the action.
+    fn attach_online_activation(
+        &self,
+        element: Stateful<Div>,
+        enabled: bool,
+        on_click: Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let click_cb = on_click.clone();
+        let key_cb = on_click;
+        element
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if enabled {
+                    click_cb(this, window, cx);
+                }
+            }))
+            .capture_key_down(cx.listener(
+                move |this, event: &KeyDownEvent, window, cx| {
+                    let modifiers = &event.keystroke.modifiers;
+                    let decision = online_activation_decision(
+                        &event.keystroke.key,
+                        modifiers.control || modifiers.platform,
+                        modifiers.alt,
+                        modifiers.shift,
+                        event.is_held,
+                        enabled,
+                    );
+                    if decision != OnlineActivationDecision::Pass {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        if decision == OnlineActivationDecision::Activate {
+                            key_cb(this, window, cx);
+                        }
+                    }
+                },
+            ))
+    }
+
     // ------------------------------------------------------------------ small focusable builders
 
     fn online_focus_border(&self, focused: bool, default: Rgba, colors: &ThemeColors) -> Rgba {
@@ -80,13 +175,27 @@ impl TuneUnsealApp {
         let handle = self.online_focus_handle(key, cx);
         let focused = handle.is_focused(window);
         let label = label.into();
+        let on_click: Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)> = Rc::new(on_click);
         let default_border = if enabled && primary {
             colors.accent
         } else {
             colors.border_subtle
         };
-        let mut button = div()
+        // `accent_border` composited over the accent fill is indistinguishable
+        // from the fill itself, so an enabled primary button renders the
+        // required 1px ring just outside its border box when focused. A drop
+        // shadow does not affect layout size or alignment, and the control
+        // measurement reserves the same 1px outset so reveal keeps the whole
+        // ring inside the viewport.
+        let primary_focus_ring = focused && enabled && primary;
+        let outer_ring_outset = if enabled && primary {
+            ONLINE_PRIMARY_FOCUS_RING_OUTSET
+        } else {
+            0.0
+        };
+        let button = div()
             .id(id)
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -100,6 +209,12 @@ impl TuneUnsealApp {
             .font_weight(FontWeight::MEDIUM)
             .border_1()
             .border_color(self.online_focus_border(focused, default_border, colors))
+            .when(primary_focus_ring, |el| {
+                el.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), colors.accent_border.into())
+                        .spread_radius(px(ONLINE_PRIMARY_FOCUS_RING_OUTSET)),
+                ])
+            })
             .bg(if !enabled {
                 colors.elevated
             } else if primary {
@@ -117,12 +232,12 @@ impl TuneUnsealApp {
             .track_focus(&handle)
             .role(Role::Button)
             .aria_label(label.clone())
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if enabled {
-                    on_click(this, window, cx);
-                }
-            }))
+            .when_some(
+                self.online_focus_measure_with_outer_ring(key, outer_ring_outset),
+                |el, measure| el.child(measure),
+            )
             .child(label);
+        let mut button = self.attach_online_activation(button, enabled, on_click, cx);
         if !enabled {
             button = button.opacity(0.7).cursor(CursorStyle::Arrow);
         } else if primary {
@@ -174,8 +289,11 @@ impl TuneUnsealApp {
     {
         let handle = self.online_focus_handle(key, cx);
         let focused = handle.is_focused(window);
-        let mut button = div()
+        let on_click: Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)> =
+            Rc::new(move |this, _window, cx| on_click(this, cx));
+        let button = div()
             .id(id)
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -191,12 +309,11 @@ impl TuneUnsealApp {
             .track_focus(&handle)
             .role(Role::Button)
             .aria_label(aria_label)
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                if enabled {
-                    on_click(this, cx);
-                }
-            }))
+            .when_some(self.online_focus_measure(key), |el, measure| {
+                el.child(measure)
+            })
             .child(symbol);
+        let mut button = self.attach_online_activation(button, enabled, on_click, cx);
         if enabled {
             button = button.cursor(CursorStyle::PointingHand).hover(move |s| {
                 let hovered = s.bg(colors.hover);
@@ -280,8 +397,11 @@ impl TuneUnsealApp {
         let handle = self.online_focus_handle(key, cx);
         let focused = handle.is_focused(window);
         let mark = self.online_check_mark(checked, partial, enabled, colors);
-        div()
+        let on_click: Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)> =
+            Rc::new(move |this, _window, cx| on_click(this, cx));
+        let area = div()
             .id(id.into())
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -295,12 +415,11 @@ impl TuneUnsealApp {
             .role(Role::CheckBox)
             .aria_label(aria_label)
             .aria_toggled(toggled)
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                if enabled {
-                    on_click(this, cx);
-                }
-            }))
-            .child(mark)
+            .when_some(self.online_focus_measure(key), |el, measure| {
+                el.child(measure)
+            })
+            .child(mark);
+        self.attach_online_activation(area, enabled, on_click, cx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -323,8 +442,11 @@ impl TuneUnsealApp {
     {
         let handle = self.online_focus_handle(key, cx);
         let focused = handle.is_focused(window);
-        let mut cell = div()
+        let on_click: Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)> =
+            Rc::new(move |this, _window, cx| on_click(this, cx));
+        let cell = div()
             .id(id.into())
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -336,12 +458,11 @@ impl TuneUnsealApp {
             .track_focus(&handle)
             .role(Role::Button)
             .aria_label(aria_label)
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                if enabled {
-                    on_click(this, cx);
-                }
-            }))
+            .when_some(self.online_focus_measure(key), |el, measure| {
+                el.child(measure)
+            })
             .child(icon(icon_name, 16., icon_color));
+        let mut cell = self.attach_online_activation(cell, enabled, on_click, cx);
         if enabled {
             cell = cell.cursor(CursorStyle::PointingHand).hover(move |s| s.bg(colors.hover));
             if pressed_border {
@@ -467,8 +588,15 @@ impl TuneUnsealApp {
         } else {
             colors.border_subtle
         };
-        let mut trigger = div()
+        let on_click: Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)> =
+            Rc::new(|this, _window, cx| {
+                this.online_settings_expanded = !this.online_settings_expanded;
+                this.preserve_main_scroll_for_layout_change(cx);
+                cx.notify();
+            });
+        let trigger = div()
             .id("online-settings-trigger")
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -484,11 +612,10 @@ impl TuneUnsealApp {
             .role(Role::Button)
             .aria_label(aria)
             .aria_expanded(expanded)
-            .on_click(cx.listener(|this, _, _window, cx| {
-                this.online_settings_expanded = !this.online_settings_expanded;
-                this.preserve_main_scroll_for_layout_change(cx);
-                cx.notify();
-            }));
+            .when_some(self.online_focus_measure(ONLINE_FOCUS_SETTINGS), |el, measure| {
+                el.child(measure)
+            });
+        let mut trigger = self.attach_online_activation(trigger, true, on_click, cx);
         if compact {
             trigger = trigger
                 .bg(if expanded {
@@ -1198,7 +1325,9 @@ impl TuneUnsealApp {
             0.,
             &colors,
             self.online_query_input.clone(),
-        );
+        )
+        .relative()
+        .child(self.online_measure_focus_rect(ONLINE_FOCUS_QUERY, 0.0));
         let search_label = if searching { "搜索中…" } else { "搜索" };
         let search_button = self.online_button(
             "online-search-btn",
@@ -1270,11 +1399,18 @@ impl TuneUnsealApp {
                 .gap(px(8.));
             for source in &plugin_sources {
                 let selected = selected_sources.iter().any(|id| id == &source.id);
-                let handle = self.online_focus_handle(&online_focus_source_key(&source.id), cx);
+                let source_key = online_focus_source_key(&source.id);
+                let handle = self.online_focus_handle(&source_key, cx);
                 let focused = handle.is_focused(window);
                 let sid = source.id.clone();
-                let mut chip = div()
+                let on_click: Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)> =
+                    Rc::new(move |this, _window, cx| {
+                        let next = !this.online_source_selected(&sid);
+                        this.toggle_online_source(&sid, next, cx);
+                    });
+                let chip = div()
                     .id(format!("online-source-{}", source.id))
+                    .relative()
                     .flex()
                     .flex_none()
                     .items_center()
@@ -1298,10 +1434,9 @@ impl TuneUnsealApp {
                     .role(Role::CheckBox)
                     .aria_label(source.name.clone())
                     .aria_toggled(Toggled::from(selected))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        let next = !this.online_source_selected(&sid);
-                        this.toggle_online_source(&sid, next, cx);
-                    }))
+                    .when_some(self.online_focus_measure(&source_key), |el, measure| {
+                        el.child(measure)
+                    })
                     .child(
                         div()
                             .flex()
@@ -1333,6 +1468,7 @@ impl TuneUnsealApp {
                             })
                             .child(source.name.clone()),
                     );
+                let mut chip = self.attach_online_activation(chip, true, on_click, cx);
                 if !focused && !selected {
                     chip = chip.hover(move |s| s.border_color(colors.border_strong));
                 }
@@ -1479,7 +1615,9 @@ impl TuneUnsealApp {
                 if narrow { 160. } else { 0. },
                 &colors,
                 self.online_filter_input.clone(),
-            );
+            )
+            .relative()
+            .child(self.online_measure_focus_rect(ONLINE_FOCUS_FILTER, 0.0));
             let clear_enabled = !self.online_filter_text.is_empty();
             let clear_filter = self.online_button(
                 "online-filter-clear",
@@ -1498,8 +1636,11 @@ impl TuneUnsealApp {
 
             let switch_handle = self.online_focus_handle(ONLINE_FOCUS_SHOW_HIDDEN, cx);
             let switch_focused = switch_handle.is_focused(window);
+            let switch_click: Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)> =
+                Rc::new(|this, _window, cx| this.toggle_online_show_hidden(cx));
             let show_hidden_group = div()
                 .id("online-show-hidden-group")
+                .relative()
                 .flex()
                 .flex_none()
                 .items_center()
@@ -1518,7 +1659,9 @@ impl TuneUnsealApp {
                 .role(Role::Switch)
                 .aria_label("显示不可播放")
                 .aria_toggled(Toggled::from(self.online_show_hidden))
-                .on_click(cx.listener(|this, _, _window, cx| this.toggle_online_show_hidden(cx)))
+                .when_some(self.online_focus_measure(ONLINE_FOCUS_SHOW_HIDDEN), |el, measure| {
+                    el.child(measure)
+                })
                 .child(
                     div()
                         .text_size(px(12.))
@@ -1550,6 +1693,8 @@ impl TuneUnsealApp {
                                 .border_color(colors.border_subtle),
                         ),
                 );
+            let show_hidden_group =
+                self.attach_online_activation(show_hidden_group, true, switch_click, cx);
 
             let toolbar_row1 = div()
                 .flex()
@@ -1703,50 +1848,57 @@ impl TuneUnsealApp {
                         let toggle_handle = self.online_focus_handle(ONLINE_FOCUS_ERRORS_TOGGLE, cx);
                         let toggle_focused = toggle_handle.is_focused(window);
                         let next_expanded = !errors_effective;
-                        summary = summary.child(
-                            div()
-                                .id("online-errors-toggle")
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(px(4.))
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(self.online_focus_border(
-                                    toggle_focused,
-                                    rgba(0x00000000),
-                                    &colors,
-                                ))
-                                .cursor(CursorStyle::PointingHand)
-                                .text_size(px(12.))
-                                .text_color(colors.error)
-                                .hover(move |s| s.bg(colors.hover))
-                                .track_focus(&toggle_handle)
-                                .role(Role::Button)
-                                .aria_label(if errors_effective {
-                                    "收起音源错误"
+                        let toggle_click: Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)> =
+                            Rc::new(move |this, _window, cx| {
+                                this.online_errors_expanded = Some(next_expanded);
+                                this.preserve_main_scroll_for_layout_change(cx);
+                                cx.notify();
+                            });
+                        let toggle = div()
+                            .id("online-errors-toggle")
+                            .relative()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(self.online_focus_border(
+                                toggle_focused,
+                                rgba(0x00000000),
+                                &colors,
+                            ))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(12.))
+                            .text_color(colors.error)
+                            .hover(move |s| s.bg(colors.hover))
+                            .track_focus(&toggle_handle)
+                            .role(Role::Button)
+                            .aria_label(if errors_effective {
+                                "收起音源错误"
+                            } else {
+                                "展开音源错误"
+                            })
+                            .aria_expanded(errors_effective)
+                            .when_some(
+                                self.online_focus_measure(ONLINE_FOCUS_ERRORS_TOGGLE),
+                                |el, measure| el.child(measure),
+                            )
+                            .child(format!("{} 个音源失败", self.online_errors.len()))
+                            .child(icon(
+                                if errors_effective {
+                                    "chevron-up"
                                 } else {
-                                    "展开音源错误"
-                                })
-                                .aria_expanded(errors_effective)
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.online_errors_expanded = Some(next_expanded);
-                                    this.preserve_main_scroll_for_layout_change(cx);
-                                    cx.notify();
-                                }))
-                                .child(format!("{} 个音源失败", self.online_errors.len()))
-                                .child(icon(
-                                    if errors_effective {
-                                        "chevron-up"
-                                    } else {
-                                        "chevron-down"
-                                    },
-                                    11.,
-                                    colors.error,
-                                )),
-                        );
+                                    "chevron-down"
+                                },
+                                11.,
+                                colors.error,
+                            ));
+                        let toggle =
+                            self.attach_online_activation(toggle, true, toggle_click, cx);
+                        summary = summary.child(toggle);
                     }
                     if filter_active && playable_total > 0 {
                         let visible_playable = visible_rows
@@ -2092,12 +2244,14 @@ impl TuneUnsealApp {
                     self.online_virtual_rows(&visible_rows, compact, &colors, window, cx)
                 } else {
                     let mut rows_div = div()
+                        .relative()
                         .flex()
                         .flex_col()
                         .gap(px(ONLINE_ROW_GAP))
                         .flex_none()
                         .px(px(PAGE_PADDING_X))
-                        .pb(px(PAGE_PADDING_Y));
+                        .pb(px(PAGE_PADDING_Y))
+                        .child(self.online_rows_top_canvas());
                     for (index, track) in visible_rows.iter().enumerate() {
                         rows_div = rows_div.child(self.online_result_row(
                             track, index, compact, &colors, window, cx,
