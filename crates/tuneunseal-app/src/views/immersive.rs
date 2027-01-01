@@ -8,7 +8,7 @@ use crate::views::player::{ratio_from_x, slider_canvas};
 use crate::widgets::{icon, icon_button};
 use gpui::{
     div, linear_color_stop, linear_gradient, point, prelude::*, px, AnyElement, Context, Div,
-    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Window,
+    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent, Window,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -315,8 +315,14 @@ impl TuneUnsealApp {
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.))
+                    .min_w(px(0.))
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .scrollbar_width(px(0.))
                     .track_scroll(&self.immersive_scroll)
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                        this.on_local_scroll(ScrollRegion::Immersive, event, window, cx);
+                    }))
                     .px(px(48.))
                     .pt(px(220.))
                     .pb(px(250.));
@@ -454,6 +460,23 @@ impl TuneUnsealApp {
             )
             .child(div().w(px(120.)));
 
+        let mut lyrics_wrap = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .child(lyrics_area);
+        if let Some(bar) = self.scrollbar_overlay_for(
+            ScrollRegion::Immersive,
+            "immersive-scrollbar",
+            &colors,
+            cx,
+        ) {
+            lyrics_wrap = lyrics_wrap.child(bar);
+        }
+
         div()
             .relative()
             .flex()
@@ -468,7 +491,7 @@ impl TuneUnsealApp {
             ))
             .child(self.render_immersive_title_bar(window, cx))
             .child(header)
-            .child(lyrics_area)
+            .child(lyrics_wrap)
             .child(bottom)
     }
 }

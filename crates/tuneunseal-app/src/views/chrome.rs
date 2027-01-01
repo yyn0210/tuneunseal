@@ -7,9 +7,9 @@ use crate::widgets::{icon, icon_button};
 use tuneunseal_core::plugins::UiPlacement;
 use tuneunseal_core::update;
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, BoxShadow, CursorStyle,
-    Decorations, Div, Focusable, FontWeight, MouseButton, ResizeEdge, Rgba, Stateful,
-    WindowControlArea,
+    div, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, BoxShadow, Context,
+    CursorStyle, Decorations, Div, Focusable, FontWeight, MouseButton, ResizeEdge, Rgba,
+    ScrollEvent, Stateful, WindowControlArea,
 };
 
 /// Gradient placeholder cover with a music glyph and an explicit corner radius.
@@ -729,17 +729,14 @@ impl TuneUnsealApp {
                     .bg(colors.border_subtle)
             };
 
-            let mut rail = div()
-                .id("sidebar-rail")
+            let mut rail_primary = div()
                 .flex()
                 .flex_col()
+                .flex_none()
                 .items_center()
-                .flex_1()
-                .min_h(px(0.))
                 .gap(px(4.))
                 .px(px(8.))
-                .py(px(10.))
-                .overflow_y_scroll()
+                .pt(px(10.))
                 .child(self.rail_nav(
                     "nav-home",
                     View::Home,
@@ -783,7 +780,7 @@ impl TuneUnsealApp {
                 ));
             for (plugin_id, title) in self.plugin_ui_slots(UiPlacement::Sidebar) {
                 let view_id = plugin_id.clone();
-                rail = rail.child(self.rail_nav(
+                rail_primary = rail_primary.child(self.rail_nav(
                     format!("nav-plugin-{plugin_id}"),
                     View::PluginPage(view_id),
                     "plugin",
@@ -792,12 +789,41 @@ impl TuneUnsealApp {
                     cx,
                 ));
             }
+
             let tool_slots = self.plugin_ui_slots(UiPlacement::ToolsPage);
-            if !tool_slots.is_empty() {
-                rail = rail.child(divider(&colors));
+            let has_tools = !tool_slots.is_empty();
+            let has_playlists = !self.playlists.is_empty();
+            let mut rail_middle = div()
+                .id("sidebar-rail-scroll")
+                .flex()
+                .flex_col()
+                .items_center()
+                .flex_1()
+                .min_h(px(0.))
+                .gap(px(4.))
+                .pl(px(8.))
+                .pr(px(12.))
+                .pb(px(10.))
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .scrollbar_width(px(0.))
+                .track_scroll(&self.sidebar_scroll)
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                    this.on_local_scroll(ScrollRegion::Sidebar, event, window, cx);
+                }));
+            let mut rail_ix = 0usize;
+            let mut active_rail_ix: Option<usize> = None;
+            if has_tools || has_playlists {
+                rail_middle = rail_middle.child(divider(&colors));
+                rail_ix += 1;
+            }
+            if has_tools {
                 for (plugin_id, title) in tool_slots {
                     let view_id = plugin_id.clone();
-                    rail = rail.child(self.rail_nav(
+                    if matches!(&self.view, View::PluginPage(id) if id == &plugin_id) {
+                        active_rail_ix = Some(rail_ix);
+                    }
+                    rail_middle = rail_middle.child(self.rail_nav(
                         format!("nav-tool-{plugin_id}"),
                         View::PluginPage(view_id),
                         "plugin",
@@ -805,15 +831,18 @@ impl TuneUnsealApp {
                         &colors,
                         cx,
                     ));
+                    rail_ix += 1;
                 }
             }
-            if !self.playlists.is_empty() {
-                rail = rail.child(divider(&colors));
+            if has_playlists {
                 for playlist in &self.playlists {
                     let active = self.view == View::Playlist(playlist.id.clone());
+                    if active {
+                        active_rail_ix = Some(rail_ix);
+                    }
                     let pid = playlist.id.clone();
                     let aria = playlist.name.clone();
-                    rail = rail.child(
+                    rail_middle = rail_middle.child(
                         div()
                             .id(format!("playlist-rail-{}", playlist.id))
                             .flex()
@@ -835,9 +864,31 @@ impl TuneUnsealApp {
                                 this.on_nav(View::Playlist(pid.clone()), window, cx)
                             })),
                     );
+                    rail_ix += 1;
                 }
             }
-            rail = rail.child(divider(&colors));
+            if self.pending_sidebar_reveal.get() {
+                if let Some(ix) = active_rail_ix {
+                    self.sidebar_scroll.scroll_to_item(ix);
+                }
+                self.pending_sidebar_reveal.set(false);
+            }
+            let mut rail_wrap = div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .child(rail_middle);
+            if let Some(bar) = self.scrollbar_overlay_for(
+                ScrollRegion::Sidebar,
+                "sidebar-rail-scrollbar",
+                &colors,
+                cx,
+            ) {
+                rail_wrap = rail_wrap.child(bar);
+            }
 
             let footer = div()
                 .flex()
@@ -878,7 +929,8 @@ impl TuneUnsealApp {
 
             return panel
                 .child(rail_header)
-                .child(rail)
+                .child(rail_primary)
+                .child(rail_wrap)
                 .child(footer)
                 .into_any_element();
         }
@@ -982,15 +1034,28 @@ impl TuneUnsealApp {
             .flex_1()
             .min_h(px(0.))
             .gap(px(2.))
-            .px(px(10.))
+            .pl(px(10.))
+            .pr(px(12.))
             .pt(px(2.))
             .pb(px(8.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .scrollbar_width(px(0.))
+            .track_scroll(&self.sidebar_scroll)
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                this.on_local_scroll(ScrollRegion::Sidebar, event, window, cx);
+            }));
+        let mut middle_ix = 0usize;
+        let mut active_middle_ix: Option<usize> = None;
         let tool_slots = self.plugin_ui_slots(UiPlacement::ToolsPage);
         if !tool_slots.is_empty() {
             middle = middle.child(self.sidebar_section_label("工具", &colors));
+            middle_ix += 1;
             for (plugin_id, title) in tool_slots {
                 let view_id = plugin_id.clone();
+                if matches!(&self.view, View::PluginPage(id) if id == &plugin_id) {
+                    active_middle_ix = Some(middle_ix);
+                }
                 middle = middle.child(self.nav_row(
                     format!("nav-tool-{plugin_id}"),
                     View::PluginPage(view_id),
@@ -999,6 +1064,7 @@ impl TuneUnsealApp {
                     &colors,
                     cx,
                 ));
+                middle_ix += 1;
             }
         }
         middle = middle.child(
@@ -1045,6 +1111,7 @@ impl TuneUnsealApp {
                 ),
         );
 
+        middle_ix += 1;
         if self.playlists.is_empty() {
             middle = middle.child(
                 div()
@@ -1057,6 +1124,9 @@ impl TuneUnsealApp {
         } else {
             for playlist in &self.playlists {
                 let active = self.view == View::Playlist(playlist.id.clone());
+                if active {
+                    active_middle_ix = Some(middle_ix);
+                }
                 let mut row = div()
                     .id(format!("playlist-nav-{}", playlist.id))
                     .flex()
@@ -1090,7 +1160,31 @@ impl TuneUnsealApp {
                 middle = middle.child(row.on_click(cx.listener(move |this, _, window, cx| {
                     this.on_nav(View::Playlist(id.clone()), window, cx)
                 })));
+                middle_ix += 1;
             }
+        }
+
+        if self.pending_sidebar_reveal.get() {
+            if let Some(ix) = active_middle_ix {
+                self.sidebar_scroll.scroll_to_item(ix);
+            }
+            self.pending_sidebar_reveal.set(false);
+        }
+        let mut middle_wrap = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .child(middle);
+        if let Some(bar) = self.scrollbar_overlay_for(
+            ScrollRegion::Sidebar,
+            "sidebar-scrollbar",
+            &colors,
+            cx,
+        ) {
+            middle_wrap = middle_wrap.child(bar);
         }
 
         let footer = div()
@@ -1131,7 +1225,7 @@ impl TuneUnsealApp {
         panel
             .child(header)
             .child(primary)
-            .child(middle)
+            .child(middle_wrap)
             .child(footer)
             .into_any_element()
     }
@@ -1299,6 +1393,60 @@ impl TuneUnsealApp {
             .child(child)
     }
 
+    /// Scrollable panel inside a modal card with its own overlay scrollbar.
+    /// `height = Some(h)` fixes the height; `None` caps it at 240px and lets
+    /// shorter content shrink to fit.
+    fn modal_scroll_panel(
+        &self,
+        id: &'static str,
+        content: impl IntoElement,
+        height: Option<f32>,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut scroll = div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .flex_none()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .pr(px(12.))
+            .scrollbar_width(px(0.))
+            .track_scroll(&self.modal_scroll)
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                this.on_local_scroll(ScrollRegion::Modal, event, window, cx);
+            }));
+        scroll = match height {
+            Some(h) => scroll.h(px(h)),
+            None => scroll.max_h(px(240.)),
+        };
+        scroll = scroll.child(content);
+        let mut wrap = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .child(scroll);
+        wrap = match height {
+            Some(h) => wrap.h(px(h)),
+            None => wrap.max_h(px(240.)),
+        };
+        if let Some(bar) = self.scrollbar_overlay_for(
+            ScrollRegion::Modal,
+            "modal-scrollbar",
+            colors,
+            cx,
+        ) {
+            wrap = wrap.child(bar);
+        }
+        wrap
+    }
+
     /// Render embedded Markdown legal text as lightweight styled rows.
     fn legal_doc_body(&self, content: &str, colors: &ThemeColors) -> Div {
         let mut body = div().flex().flex_col().gap(px(3.)).w_full();
@@ -1418,13 +1566,7 @@ impl TuneUnsealApp {
                         ),
                 ),
             Modal::AddToPlaylist { track_id, track_title } => {
-                let mut list = div()
-                    .id("modal-playlist-scroll")
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .max_h(px(240.))
-                    .overflow_y_scroll();
+                let mut list = div().flex().flex_col().gap(px(4.)).w_full();
                 if self.playlists.is_empty() {
                     list = list.child(
                         div()
@@ -1472,6 +1614,13 @@ impl TuneUnsealApp {
                     }
                 }
                 let _ = track_id;
+                let list = self.modal_scroll_panel(
+                    "modal-playlist-scroll",
+                    list,
+                    None,
+                    &colors,
+                    cx,
+                );
                 self.modal_card(420., &colors)
                     .child(self.modal_heading("添加到歌单", Some(track_title.as_str()), &colors, cx))
                     .child(list)
@@ -1550,18 +1699,41 @@ impl TuneUnsealApp {
                             .flex_col()
                             .gap(px(6.))
                             .child(small_label("歌词", colors.muted))
-                            .child(
-                                div()
+                            .child({
+                                let box_scroll = div()
                                     .id("tag-lyrics-box")
                                     .h(px(180.))
                                     .p(px(10.))
+                                    .pr(px(12.))
                                     .rounded(px(RADIUS_MD))
                                     .bg(colors.elevated)
                                     .border_1()
                                     .border_color(colors.border_subtle)
                                     .overflow_y_scroll()
-                                    .child(self.tag_lyrics_input.clone()),
-                            ),
+                                    .restrict_scroll_to_axis()
+                                    .scrollbar_width(px(0.))
+                                    .track_scroll(&self.modal_scroll)
+                                    .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                                        this.on_local_scroll(ScrollRegion::Modal, event, window, cx);
+                                    }))
+                                    .child(self.tag_lyrics_input.clone());
+                                let mut wrap = div()
+                                    .relative()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_none()
+                                    .h(px(180.))
+                                    .child(box_scroll);
+                                if let Some(bar) = self.scrollbar_overlay_for(
+                                    ScrollRegion::Modal,
+                                    "modal-scrollbar",
+                                    &colors,
+                                    cx,
+                                ) {
+                                    wrap = wrap.child(bar);
+                                }
+                                wrap
+                            }),
                     )
                     .when_some(self.modal_error.clone(), |s, err| {
                         s.child(
@@ -1854,8 +2026,8 @@ impl TuneUnsealApp {
                         &colors,
                         cx,
                     ))
-                    .child(
-                        div()
+                    .child({
+                        let doc_scroll = div()
                             .id("legal-doc-scroll")
                             .flex()
                             .flex_col()
@@ -1867,8 +2039,30 @@ impl TuneUnsealApp {
                             .border_1()
                             .border_color(colors.border_subtle)
                             .overflow_y_scroll()
-                            .child(self.legal_doc_body(doc.content(), &colors)),
-                    )
+                            .restrict_scroll_to_axis()
+                            .scrollbar_width(px(0.))
+                            .track_scroll(&self.modal_scroll)
+                            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                                this.on_local_scroll(ScrollRegion::Modal, event, window, cx);
+                            }))
+                            .child(self.legal_doc_body(doc.content(), &colors));
+                        let mut wrap = div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .h(px(400.))
+                            .child(doc_scroll);
+                        if let Some(bar) = self.scrollbar_overlay_for(
+                            ScrollRegion::Modal,
+                            "modal-scrollbar",
+                            &colors,
+                            cx,
+                        ) {
+                            wrap = wrap.child(bar);
+                        }
+                        wrap
+                    })
                     .child(
                         div()
                             .flex()
@@ -2086,6 +2280,54 @@ impl TuneUnsealApp {
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(card)
     }
+}
+
+/// Empty / loading / error panel inside a main scroll container: horizontally
+/// centered, at least 240px tall, and placed 24px below the viewport top by its
+/// caller (design §12.3).
+pub fn scroll_empty_state(
+    icon_name: &str,
+    title: &str,
+    hint: &str,
+    colors: &ThemeColors,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .min_w(px(0.))
+        .min_h(px(240.))
+        .items_center()
+        .justify_center()
+        .gap(px(8.))
+        .p(px(24.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(56.))
+                .rounded(px(28.))
+                .bg(colors.elevated)
+                .border_1()
+                .border_color(colors.border_subtle)
+                .child(icon(icon_name, 24., colors.muted)),
+        )
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors.text)
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .max_w(px(380.))
+                .text_size(px(12.5))
+                .text_color(colors.muted)
+                .child(hint.to_string()),
+        )
 }
 
 /// Generic centered empty-state block.

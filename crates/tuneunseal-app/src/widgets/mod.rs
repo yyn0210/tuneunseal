@@ -1,5 +1,6 @@
 //! Custom GPUI widgets and small visual helpers.
 
+pub mod scrollbar;
 pub mod text_area;
 pub mod text_input;
 

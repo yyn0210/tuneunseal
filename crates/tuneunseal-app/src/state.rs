@@ -170,7 +170,7 @@ pub enum DrawerTab {
     Spectrum,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LibraryTab {
     Songs,
     Albums,
@@ -1096,6 +1096,38 @@ pub fn online_focus_order(input: &OnlineFocusOrderInput) -> Vec<String> {
     order
 }
 
+/// Track key addressed by an online row-control focus key
+/// (`row-check:`, `row-play:`, `row-download:`), or `None` for static controls.
+pub fn online_row_focus_track_key(key: &str) -> Option<&str> {
+    ["row-check:", "row-play:", "row-download:"]
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix))
+}
+
+/// Next index in the online Tab order for a Tab / Shift+Tab step.
+pub fn online_focus_step_index(
+    len: usize,
+    current: Option<usize>,
+    backwards: bool,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match current {
+        Some(index) if backwards => ((index % len) + len - 1) % len,
+        Some(index) => (index % len + 1) % len,
+        None if backwards => len - 1,
+        None => 0,
+    })
+}
+
+/// Row index addressed by an online row-control focus key in the current
+/// visible rows. Returns `None` for static controls and stale row keys.
+pub fn online_focus_row_index(key: &str, rows: &[OnlineFocusRow]) -> Option<usize> {
+    let track_key = online_row_focus_track_key(key)?;
+    rows.iter().position(|row| row.track_key == track_key)
+}
+
 /// Per-row download state for the current online search generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OnlineDownloadState {
@@ -1562,6 +1594,575 @@ pub fn player_bar_metrics(window_width: f32) -> PlayerBarMetrics {
         speed_width,
         time_width,
     }
+}
+
+// ------------------------------------------------------------------ page scroll model (design §12)
+
+/// Session-only scroll memory key, aligned with `View` plus the Library tab
+/// and list/detail identifiers. Never persisted to settings.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ScrollMemoryKey {
+    Home,
+    Library(LibraryTab),
+    Recent,
+    Favorites,
+    Search,
+    Playlist(String),
+    Album(String),
+    Artist(String),
+    OnlineSearch,
+    Plugins,
+    PluginPage(String),
+    Equalizer,
+    Settings,
+}
+
+/// Map a view and the active Library tab to its scroll memory key.
+pub fn scroll_key_for_view(view: &View, library_tab: LibraryTab) -> ScrollMemoryKey {
+    match view {
+        View::Home => ScrollMemoryKey::Home,
+        View::Library => ScrollMemoryKey::Library(library_tab),
+        View::Recent => ScrollMemoryKey::Recent,
+        View::Favorites => ScrollMemoryKey::Favorites,
+        View::Search => ScrollMemoryKey::Search,
+        View::Playlist(id) => ScrollMemoryKey::Playlist(id.clone()),
+        View::Album(name) => ScrollMemoryKey::Album(name.clone()),
+        View::Artist(name) => ScrollMemoryKey::Artist(name.clone()),
+        View::OnlineSearch => ScrollMemoryKey::OnlineSearch,
+        View::Plugins => ScrollMemoryKey::Plugins,
+        View::PluginPage(id) => ScrollMemoryKey::PluginPage(id.clone()),
+        View::Equalizer => ScrollMemoryKey::Equalizer,
+        View::Settings => ScrollMemoryKey::Settings,
+    }
+}
+
+/// Maximum number of remembered scroll positions (LRU).
+pub const SCROLL_MEMORY_CAPACITY: usize = 64;
+/// Lists with more visible rows than this must use virtualized rendering.
+pub const VIRTUALIZE_ROW_THRESHOLD: usize = 100;
+/// Overlap kept when paging with PageUp/PageDown (approximately one row).
+pub const SCROLL_PAGE_OVERLAP: f32 = 48.0;
+
+// Scrollbar and sticky-header tokens (design §12.6).
+pub const SCROLLBAR_WIDTH: f32 = 8.0;
+pub const SCROLLBAR_HIT_WIDTH: f32 = 12.0;
+pub const SCROLLBAR_INSET: f32 = 4.0;
+pub const SCROLLBAR_RADIUS: f32 = 4.0;
+pub const SCROLLBAR_MIN_THUMB: f32 = 32.0;
+pub const SCROLLBAR_HIDE_DELAY_MS: u64 = 1200;
+pub const SCROLLBAR_FADE_MS: f32 = 120.0;
+pub const STICKY_SHADOW_HEIGHT: f32 = 6.0;
+pub const STICKY_HEADER_HEIGHT: f32 = 32.0;
+pub const EMPTY_STATE_TOP_GAP: f32 = 24.0;
+
+/// Logical scroll regions with independent overlay scrollbars.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScrollRegion {
+    Main,
+    Sidebar,
+    Queue,
+    Lyrics,
+    Immersive,
+    PluginOutput,
+    Modal,
+}
+
+pub const SCROLL_REGIONS: [ScrollRegion; 7] = [
+    ScrollRegion::Main,
+    ScrollRegion::Sidebar,
+    ScrollRegion::Queue,
+    ScrollRegion::Lyrics,
+    ScrollRegion::Immersive,
+    ScrollRegion::PluginOutput,
+    ScrollRegion::Modal,
+];
+
+/// Target opacity for a scrollbar given hover/drag/idle state.
+pub fn scrollbar_target_opacity(hovered: bool, dragging: bool, idle_ms: u64) -> f32 {
+    if hovered || dragging || idle_ms < SCROLLBAR_HIDE_DELAY_MS {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Advance the 120ms fade animation. With reduce-motion enabled the target is
+/// applied immediately (no transition).
+pub fn advance_scrollbar_opacity(
+    current: f32,
+    target: f32,
+    dt_ms: f32,
+    reduce_motion: bool,
+) -> f32 {
+    if reduce_motion || dt_ms <= 0.0 {
+        return target;
+    }
+    let step = dt_ms / SCROLLBAR_FADE_MS;
+    if target > current {
+        (current + step).min(target)
+    } else {
+        (current - step).max(target)
+    }
+}
+
+/// Session-only LRU of pixel scroll offsets keyed by page context.
+#[derive(Clone, Debug, Default)]
+pub struct ScrollMemory {
+    entries: Vec<(ScrollMemoryKey, f32)>,
+    capacity: usize,
+}
+
+impl ScrollMemory {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub fn get(&self, key: &ScrollMemoryKey) -> Option<f32> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, offset)| *offset)
+    }
+
+    /// Record (or refresh) an offset, moving the key to the most-recent
+    /// position and evicting the least-recently used entry past capacity.
+    pub fn record(&mut self, key: ScrollMemoryKey, offset: f32) {
+        let offset = if offset.is_finite() { offset.max(0.0) } else { 0.0 };
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        self.entries.insert(0, (key, offset));
+        if self.entries.len() > self.capacity {
+            self.entries.truncate(self.capacity);
+        }
+    }
+
+    pub fn remove(&mut self, key: &ScrollMemoryKey) {
+        self.entries.retain(|(k, _)| k != key);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Clamp a scroll offset to the available scroll range.
+pub fn clamp_scroll_offset(offset: f32, max_offset: f32) -> f32 {
+    if !offset.is_finite() || max_offset <= 0.0 {
+        0.0
+    } else {
+        offset.clamp(0.0, max_offset)
+    }
+}
+
+/// Pending main-viewport scroll restore created by navigation or a layout change.
+///
+/// GPUI only refreshes the tracked `ScrollHandle` bounds and `max_offset` when
+/// the target scroll container prepaints. `created_generation` records the
+/// probe generation at request time so restoration waits for a prepaint that
+/// happened after this request instead of clamping against the outgoing page's
+/// stale `max_offset`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingScrollRestore {
+    pub key: ScrollMemoryKey,
+    pub target: f32,
+    pub created_generation: u64,
+    pub wait_ticks: u8,
+}
+
+/// Result of advancing the cross-frame main-scroll restore state machine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MainScrollRestoreStep {
+    Idle,
+    Waiting,
+    Cancelled,
+    Apply(f32),
+}
+
+pub const MAIN_SCROLL_RESTORE_MAX_WAIT_TICKS: u8 = 30;
+
+/// Advance a pending main-viewport restore without ever clamping against the
+/// previous page's `max_offset`. Confirmation is only allowed once the target
+/// page has prepainted after the restore request (`layout_generation` advanced)
+/// and produced a usable viewport.
+pub fn step_main_scroll_restore(
+    pending: &mut Option<PendingScrollRestore>,
+    current_key: &ScrollMemoryKey,
+    layout_generation: u64,
+    viewport_height: f32,
+    max_offset: f32,
+) -> MainScrollRestoreStep {
+    let Some(restore) = pending.as_mut() else {
+        return MainScrollRestoreStep::Idle;
+    };
+    if restore.key != *current_key {
+        *pending = None;
+        return MainScrollRestoreStep::Cancelled;
+    }
+    // Before the target page has prepainted there is no fresh max_offset to
+    // clamp against; wait without timing out so a background/minimized switch
+    // does not lose the remembered position.
+    if layout_generation <= restore.created_generation {
+        return MainScrollRestoreStep::Waiting;
+    }
+    if viewport_height <= 0.5 {
+        restore.wait_ticks = restore.wait_ticks.saturating_add(1);
+        if restore.wait_ticks > MAIN_SCROLL_RESTORE_MAX_WAIT_TICKS {
+            *pending = None;
+            return MainScrollRestoreStep::Cancelled;
+        }
+        return MainScrollRestoreStep::Waiting;
+    }
+    let offset = clamp_scroll_offset(restore.target.max(0.0), max_offset);
+    *pending = None;
+    MainScrollRestoreStep::Apply(offset)
+}
+
+/// Page stride for keyboard paging: viewport minus sticky header and a
+/// one-row overlap so context is not lost between pages.
+pub fn scroll_page_step(viewport_height: f32, sticky_header_height: f32) -> f32 {
+    let vp = if viewport_height.is_finite() {
+        viewport_height.max(0.0)
+    } else {
+        0.0
+    };
+    let sticky = if sticky_header_height.is_finite() {
+        sticky_header_height.max(0.0)
+    } else {
+        0.0
+    };
+    (vp - sticky - SCROLL_PAGE_OVERLAP).max(1.0)
+}
+
+/// Keys handled as incremental page scrolling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollKey {
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// Compute the target offset for a keyboard scroll key, or `None` when the
+/// container has no scroll space.
+pub fn keyboard_scroll_target(
+    current: f32,
+    max_offset: f32,
+    key: ScrollKey,
+    viewport_height: f32,
+    sticky_header_height: f32,
+) -> Option<f32> {
+    let current = clamp_scroll_offset(current, max_offset);
+    if max_offset <= 0.5 {
+        return None;
+    }
+    let target = match key {
+        ScrollKey::PageUp => {
+            current - scroll_page_step(viewport_height, sticky_header_height)
+        }
+        ScrollKey::PageDown => {
+            current + scroll_page_step(viewport_height, sticky_header_height)
+        }
+        ScrollKey::Home => 0.0,
+        ScrollKey::End => max_offset,
+    };
+    Some(clamp_scroll_offset(target, max_offset))
+}
+
+/// Whether a list of `visible_rows` needs virtualized rendering.
+pub fn should_virtualize_rows(visible_rows: usize) -> bool {
+    visible_rows > VIRTUALIZE_ROW_THRESHOLD
+}
+
+/// Height of one online search result row: 56px normally, 72px when the
+/// download failed (fixed so rows never change height on hover/selection).
+pub fn online_row_height(download_failed: bool) -> f32 {
+    if download_failed {
+        72.0
+    } else {
+        56.0
+    }
+}
+
+/// Column widths shared by the online-search result header and data rows.
+/// Both read the same columns so the sticky header cannot drift from rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OnlineTableColumns {
+    pub check: f32,
+    pub play: f32,
+    pub song_min: f32,
+    pub duration: f32,
+    pub quality: Option<f32>,
+    pub source: f32,
+    pub download: f32,
+}
+
+pub const ONLINE_COL_CHECK: f32 = 28.0;
+pub const ONLINE_TABLE_COLUMN_GAP: f32 = 8.0;
+pub const ONLINE_TABLE_PAD_X: f32 = 10.0;
+pub const ONLINE_TABLE_HEADER_HEIGHT: f32 = 32.0;
+
+#[cfg(test)]
+impl OnlineTableColumns {
+    pub fn column_count(&self) -> usize {
+        if self.quality.is_some() { 7 } else { 6 }
+    }
+
+    /// Fixed column widths plus inter-column gaps (excluding the flexible song column).
+    pub fn fixed_width_with_gaps(&self) -> f32 {
+        let widths = self.check
+            + self.play
+            + self.duration
+            + self.quality.unwrap_or(0.0)
+            + self.source
+            + self.download;
+        widths + ONLINE_TABLE_COLUMN_GAP * (self.column_count() as f32 - 1.0)
+    }
+
+    /// Minimum total content width inside the row padding.
+    pub fn minimum_content_width(&self) -> f32 {
+        self.fixed_width_with_gaps() + self.song_min
+    }
+}
+
+pub fn online_table_columns(compact: bool) -> OnlineTableColumns {
+    OnlineTableColumns {
+        check: ONLINE_COL_CHECK,
+        play: 36.0,
+        song_min: if compact { 160.0 } else { 220.0 },
+        duration: 52.0,
+        quality: (!compact).then_some(104.0),
+        source: 76.0,
+        download: 40.0,
+    }
+}
+
+/// Vertical gap between online result rows and overdraw for the virtual list.
+pub const ONLINE_ROW_GAP: f32 = 2.0;
+pub const ONLINE_VIRTUAL_OVERDRAW: f32 = 240.0;
+
+/// Pixel layout of the variable-height online result rows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OnlineVirtualLayout {
+    /// Top offset of each row relative to the rows area.
+    pub tops: Vec<f32>,
+    /// Total rows area height including gaps and bottom padding.
+    pub total_height: f32,
+}
+
+pub fn online_rows_layout(
+    row_heights: &[f32],
+    gap: f32,
+    bottom_padding: f32,
+) -> OnlineVirtualLayout {
+    let gap = gap.max(0.0);
+    let mut tops = Vec::with_capacity(row_heights.len());
+    let mut y = 0.0;
+    for (index, height) in row_heights.iter().enumerate() {
+        tops.push(y);
+        y += height.max(0.0);
+        if index + 1 < row_heights.len() {
+            y += gap;
+        }
+    }
+    let total_height = if row_heights.is_empty() {
+        0.0
+    } else {
+        y + bottom_padding.max(0.0)
+    };
+    OnlineVirtualLayout { tops, total_height }
+}
+
+/// Visible row range for the online result virtual list. `offset` is relative
+/// to the top of the rows area; `overdraw` renders extra rows above and below.
+pub fn online_visible_row_range(
+    row_heights: &[f32],
+    layout: &OnlineVirtualLayout,
+    offset: f32,
+    viewport_height: f32,
+    overdraw: f32,
+) -> std::ops::Range<usize> {
+    let count = row_heights.len();
+    if count == 0 || viewport_height <= 0.0 || offset.is_nan() || viewport_height.is_nan() {
+        return 0..0;
+    }
+    let overdraw = overdraw.max(0.0);
+    let start_y = (offset - overdraw).max(0.0);
+    let end_y = (offset + viewport_height + overdraw).max(0.0);
+    let mut start = 0;
+    while start < count
+        && layout.tops[start] + row_heights[start].max(0.0) < start_y
+    {
+        start += 1;
+    }
+    let mut end = start;
+    while end < count && layout.tops[end] <= end_y {
+        end += 1;
+    }
+    start..end
+}
+
+/// Scroll geometry of the online result viewport used when keeping a
+/// keyboard-focused virtual row visible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OnlineRowViewport {
+    pub scroll_offset: f32,
+    pub max_offset: f32,
+    pub viewport_height: f32,
+    pub sticky_height: f32,
+    pub rows_top: f32,
+}
+
+/// Compute the minimal clamped scroll offset that reveals `row_index` inside
+/// the viewport's visible band (below the sticky result header). Returns `None`
+/// when the row is already fully visible or the geometry is unusable.
+pub fn online_reveal_row_offset(
+    viewport: OnlineRowViewport,
+    layout: &OnlineVirtualLayout,
+    row_heights: &[f32],
+    row_index: usize,
+) -> Option<f32> {
+    let height = *row_heights.get(row_index)?;
+    let relative_top = *layout.tops.get(row_index)?;
+    if !height.is_finite()
+        || !relative_top.is_finite()
+        || !viewport.scroll_offset.is_finite()
+        || !viewport.max_offset.is_finite()
+        || !viewport.viewport_height.is_finite()
+        || !viewport.rows_top.is_finite()
+        || viewport.viewport_height <= 0.5
+    {
+        return None;
+    }
+    let sticky = if viewport.sticky_height.is_finite() {
+        viewport.sticky_height.max(0.0)
+    } else {
+        0.0
+    };
+    let absolute_top = viewport.rows_top + relative_top;
+    let absolute_bottom = absolute_top + height.max(0.0);
+    let visible_top = viewport.scroll_offset + sticky;
+    let visible_bottom = viewport.scroll_offset + viewport.viewport_height;
+    if absolute_top >= visible_top && absolute_bottom <= visible_bottom {
+        return None;
+    }
+    let target = if absolute_top < visible_top {
+        absolute_top - sticky
+    } else {
+        absolute_bottom - viewport.viewport_height
+    };
+    let max_offset = viewport.max_offset.max(0.0);
+    Some(target.clamp(0.0, max_offset))
+}
+
+/// Indices of the online result rows that must be mounted for a virtualized
+/// list: the visible range plus the focused row. Pinning the focused row keeps
+/// its focus handle inside GPUI's dispatch tree while paging or scrolling, so
+/// Tab/PageUp/PageDown/Home/End remain live and the focus ring returns with the
+/// same row.
+pub fn online_mounted_row_indices(
+    row_count: usize,
+    visible: std::ops::Range<usize>,
+    pinned_row: Option<usize>,
+) -> Vec<usize> {
+    let start = visible.start.min(row_count);
+    let end = visible.end.min(row_count).max(start);
+    let mut indices: Vec<usize> = (start..end).collect();
+    if let Some(row) = pinned_row.filter(|&row| row < row_count) {
+        if let Err(position) = indices.binary_search(&row) {
+            indices.insert(position, row);
+        }
+    }
+    indices
+}
+
+/// Extract a finite, non-negative scroll offset from a raw scroll handle
+/// offset (GPUI offsets are negative when scrolled down).
+#[cfg(test)]
+pub fn offset_from_scroll_y(scroll_y: f32) -> f32 {
+    if !scroll_y.is_finite() {
+        0.0
+    } else {
+        (-scroll_y).max(0.0)
+    }
+}
+
+/// Whether an in-flow sticky header has reached the viewport top given the
+/// header's unscrolled top relative to the scroll viewport and the current
+/// scroll offset (positive pixels scrolled).
+pub fn sticky_header_is_pinned(content_top: f32, scrolled: f32) -> bool {
+    content_top.is_finite()
+        && scrolled.is_finite()
+        && scrolled > 0.5
+        && scrolled + 0.5 >= content_top.max(0.0)
+}
+
+/// Thumb geometry for the overlay scrollbar: `(thumb_top, thumb_height)`
+/// relative to the track viewport.
+pub fn scrollbar_thumb_geometry(
+    viewport_height: f32,
+    content_height: f32,
+    offset: f32,
+    inset: f32,
+) -> Option<(f32, f32)> {
+    if viewport_height <= 0.0 || content_height <= viewport_height + 0.5 {
+        return None;
+    }
+    let track_height = (viewport_height - inset * 2.0).max(0.0);
+    if track_height <= 0.0 {
+        return None;
+    }
+    let thumb_height = (viewport_height * viewport_height / content_height)
+        .max(SCROLLBAR_MIN_THUMB)
+        .min(track_height);
+    let max_offset = content_height - viewport_height;
+    let scrollable_track = (track_height - thumb_height).max(0.0);
+    let ratio = if max_offset > 0.0 {
+        (offset / max_offset).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Some((inset + scrollable_track * ratio, thumb_height))
+}
+
+/// Map a pointer Y position within the scrollbar track to a scroll offset for
+/// dragging a thumb grabbed at `grab_offset` (pointer offset inside the thumb).
+pub fn scrollbar_drag_offset(
+    pointer_y: f32,
+    viewport_top: f32,
+    viewport_height: f32,
+    content_height: f32,
+    grab_offset: f32,
+    inset: f32,
+) -> Option<f32> {
+    if viewport_height <= 0.0 || content_height <= viewport_height + 0.5 {
+        return None;
+    }
+    let track_height = (viewport_height - inset * 2.0).max(0.0);
+    let thumb_height = (viewport_height * viewport_height / content_height)
+        .max(SCROLLBAR_MIN_THUMB)
+        .min(track_height);
+    let scrollable_track = (track_height - thumb_height).max(0.0);
+    if scrollable_track <= 0.0 {
+        return None;
+    }
+    let thumb_top = ((pointer_y - viewport_top) - grab_offset - inset)
+        .clamp(0.0, scrollable_track);
+    let max_offset = content_height - viewport_height;
+    Some((thumb_top / scrollable_track) * max_offset)
 }
 
 #[cfg(test)]
@@ -2563,5 +3164,877 @@ mod tests {
         // No lyrics clears pending without scheduling work.
         let none = decide_immersive_center(Some(9), None, true);
         assert!(!none.pending && !none.center_now && !none.request_frame);
+    }
+
+    #[test]
+    fn scroll_memory_is_lru_and_clamps_offsets() {
+        let mut memory = ScrollMemory::new(3);
+        memory.record(ScrollMemoryKey::Home, 120.0);
+        memory.record(ScrollMemoryKey::Recent, 40.0);
+        memory.record(ScrollMemoryKey::Favorites, 80.0);
+        assert_eq!(memory.len(), 3);
+
+        // Touch Home so Recent becomes least-recently used.
+        assert_eq!(memory.get(&ScrollMemoryKey::Home), Some(120.0));
+        memory.record(ScrollMemoryKey::Home, 160.0);
+        memory.record(ScrollMemoryKey::Library(LibraryTab::Songs), 300.0);
+        assert_eq!(memory.len(), 3);
+        assert_eq!(memory.get(&ScrollMemoryKey::Recent), None);
+        assert_eq!(memory.get(&ScrollMemoryKey::Home), Some(160.0));
+        assert_eq!(memory.get(&ScrollMemoryKey::Library(LibraryTab::Songs)), Some(300.0));
+
+        // Independent keys per library tab, playlist and details.
+        let songs = ScrollMemoryKey::Library(LibraryTab::Songs);
+        let albums = ScrollMemoryKey::Library(LibraryTab::Albums);
+        assert_ne!(songs, albums);
+        memory.record(ScrollMemoryKey::Playlist("a".into()), 20.0);
+        memory.record(ScrollMemoryKey::Playlist("b".into()), 55.0);
+        assert_eq!(memory.get(&ScrollMemoryKey::Playlist("a".into())), Some(20.0));
+        assert_eq!(memory.get(&ScrollMemoryKey::Playlist("b".into())), Some(55.0));
+        memory.remove(&ScrollMemoryKey::Playlist("a".into()));
+        assert_eq!(memory.get(&ScrollMemoryKey::Playlist("a".into())), None);
+
+        // Negative / non-finite offsets are normalized to the top.
+        memory.record(ScrollMemoryKey::Search, -12.0);
+        assert_eq!(memory.get(&ScrollMemoryKey::Search), Some(0.0));
+        memory.record(ScrollMemoryKey::Search, f32::NAN);
+        assert_eq!(memory.get(&ScrollMemoryKey::Search), Some(0.0));
+
+        // Capacity is capped (default 64) and oversized entries get evicted.
+        let mut big = ScrollMemory::new(SCROLL_MEMORY_CAPACITY);
+        for i in 0..100 {
+            big.record(ScrollMemoryKey::Playlist(format!("p{i}")), i as f32);
+        }
+        assert_eq!(big.len(), SCROLL_MEMORY_CAPACITY);
+        assert_eq!(big.get(&ScrollMemoryKey::Playlist("p0".into())), None);
+        assert_eq!(
+            big.get(&ScrollMemoryKey::Playlist("p99".into())),
+            Some(99.0)
+        );
+        big.clear();
+        assert!(big.is_empty());
+    }
+
+    #[test]
+    fn scroll_keys_map_views_and_tabs_to_distinct_keys() {
+        assert_eq!(
+            scroll_key_for_view(&View::Library, LibraryTab::Songs),
+            ScrollMemoryKey::Library(LibraryTab::Songs)
+        );
+        assert_ne!(
+            scroll_key_for_view(&View::Library, LibraryTab::Songs),
+            scroll_key_for_view(&View::Library, LibraryTab::Artists)
+        );
+        assert_eq!(
+            scroll_key_for_view(&View::Playlist("x".into()), LibraryTab::Songs),
+            ScrollMemoryKey::Playlist("x".into())
+        );
+        assert_eq!(
+            scroll_key_for_view(&View::Album("y".into()), LibraryTab::Songs),
+            ScrollMemoryKey::Album("y".into())
+        );
+        assert_eq!(
+            scroll_key_for_view(&View::Artist("z".into()), LibraryTab::Songs),
+            ScrollMemoryKey::Artist("z".into())
+        );
+        assert_eq!(
+            scroll_key_for_view(&View::PluginPage("p".into()), LibraryTab::Songs),
+            ScrollMemoryKey::PluginPage("p".into())
+        );
+        assert_eq!(
+            scroll_key_for_view(&View::OnlineSearch, LibraryTab::Songs),
+            ScrollMemoryKey::OnlineSearch
+        );
+    }
+
+    #[test]
+    fn keyboard_scroll_targets_page_and_clamps() {
+        // Page step = viewport - sticky header - 48 overlap.
+        assert_eq!(scroll_page_step(600.0, 0.0), 552.0);
+        assert_eq!(scroll_page_step(600.0, 32.0), 520.0);
+        assert_eq!(scroll_page_step(30.0, 0.0), 1.0);
+
+        // No scroll space is a no-op.
+        assert_eq!(
+            keyboard_scroll_target(0.0, 0.0, ScrollKey::PageDown, 600.0, 0.0),
+            None
+        );
+        assert_eq!(
+            keyboard_scroll_target(10.0, 0.2, ScrollKey::End, 600.0, 0.0),
+            None
+        );
+
+        // PageDown/PageUp move by the stride and clamp at both ends.
+        assert_eq!(
+            keyboard_scroll_target(0.0, 1000.0, ScrollKey::PageDown, 600.0, 0.0),
+            Some(552.0)
+        );
+        assert_eq!(
+            keyboard_scroll_target(900.0, 1000.0, ScrollKey::PageDown, 600.0, 0.0),
+            Some(1000.0)
+        );
+        assert_eq!(
+            keyboard_scroll_target(60.0, 1000.0, ScrollKey::PageUp, 600.0, 0.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            keyboard_scroll_target(700.0, 1000.0, ScrollKey::PageDown, 600.0, 32.0),
+            Some(1000.0)
+        );
+        // Home/End jump to bounds.
+        assert_eq!(
+            keyboard_scroll_target(300.0, 1000.0, ScrollKey::Home, 600.0, 0.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            keyboard_scroll_target(300.0, 1000.0, ScrollKey::End, 600.0, 0.0),
+            Some(1000.0)
+        );
+        // Out-of-range current offsets are clamped before computing.
+        assert_eq!(
+            keyboard_scroll_target(-50.0, 800.0, ScrollKey::PageDown, 600.0, 0.0),
+            Some(552.0)
+        );
+        assert_eq!(clamp_scroll_offset(900.0, 800.0), 800.0);
+        assert_eq!(clamp_scroll_offset(400.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn virtualization_threshold_and_row_heights() {
+        assert!(!should_virtualize_rows(0));
+        assert!(!should_virtualize_rows(100));
+        assert!(should_virtualize_rows(101));
+        assert!(should_virtualize_rows(1000));
+        assert_eq!(online_row_height(false), 56.0);
+        assert_eq!(online_row_height(true), 72.0);
+
+        let standard = online_table_columns(false);
+        assert_eq!(standard.quality, Some(104.0));
+        assert_eq!(standard.song_min, 220.0);
+        assert_eq!(standard.fixed_width_with_gaps(), 384.0);
+        assert_eq!(standard.minimum_content_width(), 604.0);
+        assert_eq!(standard.column_count(), 7);
+
+        let compact_columns = online_table_columns(true);
+        assert_eq!(compact_columns.quality, None);
+        assert_eq!(compact_columns.song_min, 160.0);
+        assert_eq!(compact_columns.fixed_width_with_gaps(), 272.0);
+        assert_eq!(compact_columns.minimum_content_width(), 432.0);
+        assert_eq!(compact_columns.column_count(), 6);
+    }
+
+    #[test]
+    fn online_virtual_rows_layout_and_visible_range() {
+        let heights = vec![56.0, 72.0, 56.0];
+        let layout = online_rows_layout(&heights, ONLINE_ROW_GAP, 24.0);
+        assert_eq!(layout.tops, vec![0.0, 58.0, 132.0]);
+        assert_eq!(layout.total_height, 212.0);
+
+        let range = |offset: f32, viewport: f32, overdraw: f32| {
+            online_visible_row_range(&heights, &layout, offset, viewport, overdraw)
+        };
+        assert_eq!(range(0.0, 100.0, 0.0), 0..2);
+        assert_eq!(range(70.0, 100.0, 0.0), 1..3);
+        assert_eq!(range(-100.0, 100.0, 0.0), 0..1);
+        assert_eq!(range(500.0, 100.0, 0.0), 3..3);
+        // Overdraw keeps rows above/below the viewport mounted.
+        assert_eq!(range(0.0, 100.0, 240.0), 0..3);
+        assert_eq!(range(70.0, 100.0, 240.0), 0..3);
+        assert_eq!(range(0.0, 0.0, 0.0), 0..0);
+        let empty = online_rows_layout(&[], ONLINE_ROW_GAP, 24.0);
+        assert_eq!(empty.total_height, 0.0);
+        assert_eq!(
+            online_visible_row_range(&[], &empty, 0.0, 100.0, 240.0),
+            0..0
+        );
+    }
+
+    #[test]
+    fn online_virtual_range_covers_viewport_for_long_lists() {
+        let heights: Vec<f32> = (0..1000)
+            .map(|index| if index % 7 == 0 { 72.0 } else { 56.0 })
+            .collect();
+        let layout = online_rows_layout(&heights, ONLINE_ROW_GAP, 24.0);
+        assert_eq!(layout.tops.len(), 1000);
+        assert!(layout.total_height > 56_000.0);
+        let viewport = 600.0;
+        let offsets = [
+            0.0,
+            1.0,
+            55.0,
+            58.0,
+            500.0,
+            12_345.0,
+            layout.total_height - viewport,
+        ];
+        for offset in offsets {
+            let range = online_visible_row_range(
+                &heights,
+                &layout,
+                offset,
+                viewport,
+                ONLINE_VIRTUAL_OVERDRAW,
+            );
+            assert!(!range.is_empty());
+            assert!(range.len() <= 30, "range too large: {range:?}");
+            let visible_start = offset;
+            let visible_end = offset + viewport;
+            for (index, height) in heights.iter().enumerate() {
+                let top = layout.tops[index];
+                let bottom = top + height;
+                if bottom > visible_start && top < visible_end {
+                    assert!(
+                        range.contains(&index),
+                        "offset {offset} missing row {index} in {range:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            online_visible_row_range(
+                &heights,
+                &layout,
+                layout.total_height + 1000.0,
+                viewport,
+                ONLINE_VIRTUAL_OVERDRAW
+            ),
+            1000..1000
+        );
+    }
+
+    fn online_focus_test_rows(count: usize, has_download: bool) -> Vec<OnlineFocusRow> {
+        (0..count)
+            .map(|index| OnlineFocusRow {
+                track_key: format!("demo:{index}"),
+                has_download,
+            })
+            .collect()
+    }
+
+    fn online_virtual_focus_test_order(rows: &[OnlineFocusRow]) -> Vec<String> {
+        online_focus_order(&OnlineFocusOrderInput {
+            plugin_ready: true,
+            has_toolbar: true,
+            table_visible: true,
+            has_selection_row: true,
+            rows: rows.to_vec(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn online_tab_focus_from_mounted_to_unmounted_row_reveals_and_mounts() {
+        let rows = online_focus_test_rows(150, true);
+        let heights = vec![56.0; 150];
+        let layout = online_rows_layout(&heights, ONLINE_ROW_GAP, 24.0);
+        let order = online_virtual_focus_test_order(&rows);
+
+        // Row 1 is the last row mounted with a 100px viewport and no overdraw;
+        // the next Tab step targets row 2's checkbox, which is not mounted yet.
+        let current_key = online_focus_row_download_key(&rows[1].track_key);
+        let current_index = order.iter().position(|key| key == &current_key).unwrap();
+        let next = online_focus_step_index(order.len(), Some(current_index), false).unwrap();
+        assert_eq!(order[next], online_focus_row_check_key(&rows[2].track_key));
+        let target_row = online_focus_row_index(&order[next], &rows).unwrap();
+        assert_eq!(target_row, 2);
+
+        let rows_top = 400.0;
+        let viewport_height = 100.0;
+        let max_offset = rows_top + layout.total_height - viewport_height;
+        let viewport = OnlineRowViewport {
+            scroll_offset: 0.0,
+            max_offset,
+            viewport_height,
+            sticky_height: 0.0,
+            rows_top,
+        };
+        let initial_range = online_visible_row_range(&heights, &layout, 0.0, viewport_height, 0.0);
+        assert_eq!(initial_range, 0..2);
+        assert!(
+            !online_mounted_row_indices(150, initial_range, None).contains(&target_row),
+            "row 2 should be unmounted before the Tab step"
+        );
+
+        // The Tab step reveals the target row by scrolling it into the
+        // visible band; the mount set then pins and mounts its focus handle.
+        let reveal = online_reveal_row_offset(viewport, &layout, &heights, target_row)
+            .expect("unmounted target row must produce a reveal offset");
+        assert!(reveal > 0.0 && reveal <= max_offset);
+        let viewport = OnlineRowViewport {
+            scroll_offset: reveal,
+            ..viewport
+        };
+        assert_eq!(
+            online_reveal_row_offset(viewport, &layout, &heights, target_row),
+            None
+        );
+        let top = rows_top + layout.tops[target_row];
+        let bottom = top + heights[target_row];
+        assert!(top >= viewport.scroll_offset + viewport.sticky_height);
+        assert!(bottom <= viewport.scroll_offset + viewport.viewport_height + 0.001);
+
+        let revealed_range = online_visible_row_range(
+            &heights,
+            &layout,
+            (viewport.scroll_offset - rows_top).max(0.0),
+            viewport.viewport_height,
+            ONLINE_VIRTUAL_OVERDRAW,
+        );
+        let mounted = online_mounted_row_indices(150, revealed_range, Some(target_row));
+        assert!(mounted.contains(&target_row));
+        assert!(mounted.windows(2).all(|pair| pair[0] < pair[1]));
+
+        // Focus keys for all controls in the row resolve to the same row index.
+        assert_eq!(
+            online_focus_row_index(&online_focus_row_play_key(&rows[2].track_key), &rows),
+            Some(2)
+        );
+        assert_eq!(
+            online_focus_row_index(&online_focus_row_download_key(&rows[2].track_key), &rows),
+            Some(2)
+        );
+        assert_eq!(online_focus_row_index(ONLINE_FOCUS_SELECT_ALL, &rows), None);
+    }
+
+    #[test]
+    fn online_tab_walk_through_long_virtual_list_scrolls_and_keeps_focus_visible() {
+        let rows = online_focus_test_rows(150, true);
+        let heights: Vec<f32> = (0..150)
+            .map(|index| if index % 5 == 0 { 72.0 } else { 56.0 })
+            .collect();
+        let layout = online_rows_layout(&heights, ONLINE_ROW_GAP, 24.0);
+        let order = online_virtual_focus_test_order(&rows);
+        let rows_top = 400.0;
+        let viewport_height = 600.0;
+        let sticky = 32.0;
+        let max_offset = rows_top + layout.total_height - viewport_height;
+        let mut scroll_offset = 0.0f32;
+        let mut current_index = order
+            .iter()
+            .position(|key| key == ONLINE_FOCUS_QUERY)
+            .unwrap();
+        let last_index = order
+            .iter()
+            .position(|key| key == &online_focus_row_download_key(&rows[149].track_key))
+            .unwrap();
+        let mut scrolled_while_tabbing = false;
+
+        while current_index != last_index {
+            let next = online_focus_step_index(order.len(), Some(current_index), false).unwrap();
+            let key = &order[next];
+            if let Some(row_index) = online_focus_row_index(key, &rows) {
+                let viewport = OnlineRowViewport {
+                    scroll_offset,
+                    max_offset,
+                    viewport_height,
+                    sticky_height: sticky,
+                    rows_top,
+                };
+                if let Some(target) =
+                    online_reveal_row_offset(viewport, &layout, &heights, row_index)
+                {
+                    assert!((target - scroll_offset).abs() > 0.5);
+                    scroll_offset = target;
+                    scrolled_while_tabbing = true;
+                }
+                let viewport = OnlineRowViewport {
+                    scroll_offset,
+                    ..viewport
+                };
+                // Every focused control ends up visible below the sticky header.
+                assert_eq!(
+                    online_reveal_row_offset(viewport, &layout, &heights, row_index),
+                    None
+                );
+                let top = rows_top + layout.tops[row_index];
+                let bottom = top + heights[row_index];
+                assert!(top >= scroll_offset + sticky - 0.001);
+                assert!(bottom <= scroll_offset + viewport_height + 0.001);
+                let rows_offset = (scroll_offset - rows_top).max(0.0);
+                let range = online_visible_row_range(
+                    &heights,
+                    &layout,
+                    rows_offset,
+                    viewport_height,
+                    ONLINE_VIRTUAL_OVERDRAW,
+                );
+                let mounted = online_mounted_row_indices(150, range, Some(row_index));
+                assert!(mounted.contains(&row_index));
+                assert!(mounted.windows(2).all(|pair| pair[0] < pair[1]));
+            }
+            current_index = next;
+        }
+        assert_eq!(order[current_index], online_focus_row_download_key(&rows[149].track_key));
+        assert!(scrolled_while_tabbing);
+        assert!(scroll_offset > 0.0);
+    }
+
+    #[test]
+    fn online_shift_tab_reverse_step_reveals_row_above_viewport() {
+        let rows = online_focus_test_rows(150, true);
+        let heights = vec![56.0; 150];
+        let layout = online_rows_layout(&heights, ONLINE_ROW_GAP, 24.0);
+        let order = online_virtual_focus_test_order(&rows);
+
+        let current_key = online_focus_row_check_key(&rows[30].track_key);
+        let current_index = order.iter().position(|key| key == &current_key).unwrap();
+        let previous = online_focus_step_index(order.len(), Some(current_index), true).unwrap();
+        assert_eq!(
+            order[previous],
+            online_focus_row_download_key(&rows[29].track_key)
+        );
+        let target_row = online_focus_row_index(&order[previous], &rows).unwrap();
+        assert_eq!(target_row, 29);
+
+        let rows_top = 400.0;
+        let viewport_height = 600.0;
+        let sticky = 32.0;
+        let max_offset = rows_top + layout.total_height - viewport_height;
+        // Row 30 starts at the visible band top; row 29 is hidden under it.
+        let offset = (rows_top + layout.tops[30] - sticky).max(0.0);
+        let viewport = OnlineRowViewport {
+            scroll_offset: offset,
+            max_offset,
+            viewport_height,
+            sticky_height: sticky,
+            rows_top,
+        };
+        let row29_top = rows_top + layout.tops[29];
+        let row29_bottom = row29_top + heights[29];
+        assert!(
+            row29_bottom <= offset + sticky,
+            "row 29 should be above the visible band before Shift+Tab"
+        );
+
+        let target = online_reveal_row_offset(viewport, &layout, &heights, target_row)
+            .expect("reverse step must scroll the row above back into view");
+        assert!(target < offset);
+        let viewport = OnlineRowViewport {
+            scroll_offset: target,
+            ..viewport
+        };
+        assert_eq!(
+            online_reveal_row_offset(viewport, &layout, &heights, target_row),
+            None
+        );
+        assert!(row29_top >= target + sticky);
+        assert!(row29_bottom <= target + viewport_height);
+        let range = online_visible_row_range(
+            &heights,
+            &layout,
+            (target - rows_top).max(0.0),
+            viewport_height,
+            ONLINE_VIRTUAL_OVERDRAW,
+        );
+        assert!(
+            online_mounted_row_indices(150, range, Some(target_row)).contains(&target_row)
+        );
+
+        // Shift+Tab from the first row checkbox targets a static toolbar control
+        // in the top block, not a virtual row.
+        let first_check = online_focus_row_check_key(&rows[0].track_key);
+        let first_check_index = order.iter().position(|key| key == &first_check).unwrap();
+        let previous = online_focus_step_index(order.len(), Some(first_check_index), true).unwrap();
+        assert_eq!(order[previous], ONLINE_FOCUS_SELECT_ALL);
+        assert_eq!(online_focus_row_index(&order[previous], &rows), None);
+
+        // Wrapping and empty-order guards.
+        assert_eq!(online_focus_step_index(order.len(), None, false), Some(0));
+        assert_eq!(
+            online_focus_step_index(order.len(), None, true),
+            Some(order.len() - 1)
+        );
+        assert_eq!(online_focus_step_index(0, None, false), None);
+        assert_eq!(online_focus_step_index(0, None, true), None);
+    }
+
+    #[test]
+    fn online_paging_keeps_focused_virtual_row_mounted_with_visible_range() {
+        let rows = online_focus_test_rows(150, true);
+        let heights: Vec<f32> = (0..150)
+            .map(|index| if index % 7 == 0 { 72.0 } else { 56.0 })
+            .collect();
+        let layout = online_rows_layout(&heights, ONLINE_ROW_GAP, 24.0);
+        let focus_key = online_focus_row_check_key(&rows[30].track_key);
+        assert_eq!(online_focus_row_index(&focus_key, &rows), Some(30));
+
+        let rows_top = 400.0;
+        let viewport_height = 600.0;
+        let sticky = 32.0;
+        let max_offset = rows_top + layout.total_height - viewport_height;
+        let row30_offset = (rows_top + layout.tops[30] - sticky - 10.0).max(0.0);
+        let viewport = OnlineRowViewport {
+            scroll_offset: row30_offset,
+            max_offset,
+            viewport_height,
+            sticky_height: sticky,
+            rows_top,
+        };
+        assert_eq!(
+            online_reveal_row_offset(viewport, &layout, &heights, 30),
+            None
+        );
+
+        // PageDown scrolls the page while focus remains pinned to row 30; the
+        // focused handle stays mounted even after row 30 leaves the viewport.
+        let page_down = keyboard_scroll_target(
+            row30_offset,
+            max_offset,
+            ScrollKey::PageDown,
+            viewport_height,
+            sticky,
+        )
+        .unwrap();
+        assert!(page_down > row30_offset);
+        let down_range = online_visible_row_range(
+            &heights,
+            &layout,
+            (page_down - rows_top).max(0.0),
+            viewport_height,
+            ONLINE_VIRTUAL_OVERDRAW,
+        );
+        assert!(!down_range.contains(&30));
+        let down_mounted = online_mounted_row_indices(150, down_range.clone(), Some(30));
+        assert!(down_mounted.contains(&30));
+        for index in down_range {
+            assert!(down_mounted.binary_search(&index).is_ok());
+        }
+        assert!(down_mounted.windows(2).all(|pair| pair[0] < pair[1]));
+
+        // PageUp moves back; End/Home keep the same focus row mounted and all
+        // visible rows covered.
+        let page_up = keyboard_scroll_target(
+            page_down,
+            max_offset,
+            ScrollKey::PageUp,
+            viewport_height,
+            sticky,
+        )
+        .unwrap();
+        assert!(page_up < page_down);
+        let end = keyboard_scroll_target(
+            page_up,
+            max_offset,
+            ScrollKey::End,
+            viewport_height,
+            sticky,
+        )
+        .unwrap();
+        assert_eq!(end, max_offset);
+        let end_range = online_visible_row_range(
+            &heights,
+            &layout,
+            (end - rows_top).max(0.0),
+            viewport_height,
+            ONLINE_VIRTUAL_OVERDRAW,
+        );
+        assert!(!end_range.contains(&30));
+        let end_mounted = online_mounted_row_indices(150, end_range.clone(), Some(30));
+        assert!(end_mounted.contains(&30));
+        for index in end_range {
+            assert!(end_mounted.binary_search(&index).is_ok());
+        }
+        let home = keyboard_scroll_target(
+            end,
+            max_offset,
+            ScrollKey::Home,
+            viewport_height,
+            sticky,
+        )
+        .unwrap();
+        assert_eq!(home, 0.0);
+        assert_eq!(online_focus_row_index(&focus_key, &rows), Some(30));
+    }
+
+    #[test]
+    fn online_scrolled_out_row_returns_to_viewport_with_focus_retained() {
+        let rows = online_focus_test_rows(150, true);
+        let heights = vec![56.0; 150];
+        let layout = online_rows_layout(&heights, ONLINE_ROW_GAP, 24.0);
+        let focus_key = online_focus_row_check_key(&rows[30].track_key);
+        let focus_row = online_focus_row_index(&focus_key, &rows).unwrap();
+        assert_eq!(focus_row, 30);
+
+        let rows_top = 400.0;
+        let viewport_height = 600.0;
+        let sticky = 32.0;
+        let max_offset = rows_top + layout.total_height - viewport_height;
+
+        // Scroll to the bottom: row 30 is recycled from the visible range.
+        let bottom_range = online_visible_row_range(
+            &heights,
+            &layout,
+            (max_offset - rows_top).max(0.0),
+            viewport_height,
+            ONLINE_VIRTUAL_OVERDRAW,
+        );
+        assert!(!bottom_range.contains(&focus_row));
+        assert!(
+            !online_mounted_row_indices(150, bottom_range.clone(), None).contains(&focus_row)
+        );
+        // Pinning keeps the focused row mounted and its focus key resolvable
+        // while offscreen, so GPUI still dispatches Tab/PageDown/Home/End.
+        let bottom_mounted =
+            online_mounted_row_indices(150, bottom_range, Some(focus_row));
+        assert_eq!(
+            bottom_mounted.iter().filter(|&&index| index == focus_row).count(),
+            1
+        );
+        assert_eq!(online_focus_row_index(&focus_key, &rows), Some(focus_row));
+
+        // Scroll back to row 30: it returns inside the visible range, is
+        // mounted exactly once at its layout position, and keeps the same
+        // focus key (so its 1px accent ring renders again).
+        let back_offset = (rows_top + layout.tops[focus_row] - sticky - 10.0).max(0.0);
+        let viewport = OnlineRowViewport {
+            scroll_offset: back_offset,
+            max_offset,
+            viewport_height,
+            sticky_height: sticky,
+            rows_top,
+        };
+        let reveal = online_reveal_row_offset(viewport, &layout, &heights, focus_row);
+        let settled_offset = reveal.unwrap_or(back_offset);
+        let back_range = online_visible_row_range(
+            &heights,
+            &layout,
+            (settled_offset - rows_top).max(0.0),
+            viewport_height,
+            ONLINE_VIRTUAL_OVERDRAW,
+        );
+        assert!(back_range.contains(&focus_row));
+        let back_mounted =
+            online_mounted_row_indices(150, back_range, Some(focus_row));
+        assert_eq!(
+            back_mounted.iter().filter(|&&index| index == focus_row).count(),
+            1
+        );
+        assert_eq!(online_focus_row_index(&focus_key, &rows), Some(focus_row));
+        assert_eq!(
+            layout.tops[focus_row + 1] - layout.tops[focus_row],
+            heights[focus_row] + ONLINE_ROW_GAP
+        );
+    }
+
+    #[test]
+    fn online_reveal_row_offset_clamps_and_validates_geometry() {
+        let heights = vec![56.0, 72.0, 56.0];
+        let layout = online_rows_layout(&heights, ONLINE_ROW_GAP, 24.0);
+        let rows_top = 40.0;
+        let viewport_height = 150.0;
+        let sticky = 32.0;
+        let max_offset = rows_top + layout.total_height - viewport_height;
+
+        // Row 0 is fully inside the visible band.
+        let viewport = OnlineRowViewport {
+            scroll_offset: 0.0,
+            max_offset,
+            viewport_height,
+            sticky_height: sticky,
+            rows_top,
+        };
+        assert_eq!(online_reveal_row_offset(viewport, &layout, &heights, 0), None);
+
+        // Row 1 (72px failed row) extends below the viewport -> align its bottom.
+        let reveal = online_reveal_row_offset(viewport, &layout, &heights, 1).unwrap();
+        assert_eq!(reveal, rows_top + layout.tops[1] + heights[1] - viewport_height);
+        let revealed = OnlineRowViewport {
+            scroll_offset: reveal,
+            ..viewport
+        };
+        assert_eq!(
+            online_reveal_row_offset(revealed, &layout, &heights, 1),
+            None
+        );
+
+        // Row above the visible band -> align its top below the sticky header.
+        let lower = OnlineRowViewport {
+            scroll_offset: 120.0,
+            ..viewport
+        };
+        let reveal = online_reveal_row_offset(lower, &layout, &heights, 0).unwrap();
+        assert_eq!(reveal, (rows_top - sticky).max(0.0));
+
+        // Clamp to the scrollable range.
+        let short = OnlineRowViewport {
+            scroll_offset: 0.0,
+            max_offset: 10.0,
+            ..viewport
+        };
+        assert_eq!(
+            online_reveal_row_offset(short, &layout, &heights, 2),
+            Some(10.0)
+        );
+
+        // Out-of-range rows and unusable geometry are ignored.
+        assert_eq!(online_reveal_row_offset(viewport, &layout, &heights, 3), None);
+        let zero = OnlineRowViewport {
+            viewport_height: 0.0,
+            ..viewport
+        };
+        assert_eq!(online_reveal_row_offset(zero, &layout, &heights, 1), None);
+        let nan_top = OnlineRowViewport {
+            rows_top: f32::NAN,
+            ..viewport
+        };
+        assert_eq!(online_reveal_row_offset(nan_top, &layout, &heights, 1), None);
+    }
+
+    #[test]
+    fn pending_scroll_restore_waits_for_target_page_layout_before_clamping() {
+        let songs_key = ScrollMemoryKey::Library(LibraryTab::Songs);
+        let mut pending = Some(PendingScrollRestore {
+            key: songs_key.clone(),
+            target: 2000.0,
+            created_generation: 7,
+            wait_ticks: 0,
+        });
+
+        // Same-tick restore after leaving a short page: the outgoing page's
+        // max_offset (0) must not overwrite the seeded target or clear pending.
+        assert_eq!(
+            step_main_scroll_restore(&mut pending, &songs_key, 7, 600.0, 0.0),
+            MainScrollRestoreStep::Waiting
+        );
+        assert_eq!(pending.as_ref().map(|restore| restore.target), Some(2000.0));
+
+        // The target page's first prepaint advances the generation and exposes
+        // the new content height; only now is the target clamped.
+        assert_eq!(
+            step_main_scroll_restore(&mut pending, &songs_key, 8, 600.0, 4000.0),
+            MainScrollRestoreStep::Apply(2000.0)
+        );
+        assert!(pending.is_none());
+
+        // A restored target beyond the new content clamps to the new max, not
+        // to the previous page.
+        let mut clamped = Some(PendingScrollRestore {
+            key: songs_key.clone(),
+            target: 2000.0,
+            created_generation: 10,
+            wait_ticks: 0,
+        });
+        assert_eq!(
+            step_main_scroll_restore(&mut clamped, &songs_key, 10, 600.0, 0.0),
+            MainScrollRestoreStep::Waiting
+        );
+        assert_eq!(
+            step_main_scroll_restore(&mut clamped, &songs_key, 11, 600.0, 800.0),
+            MainScrollRestoreStep::Apply(800.0)
+        );
+        assert!(clamped.is_none());
+    }
+
+    #[test]
+    fn pending_scroll_restore_covers_layout_change_and_cancellation() {
+        // preserve_main_scroll_for_layout_change: same key, wait for the
+        // post-change prepaint before clamping against the resized content.
+        let key = ScrollMemoryKey::Home;
+        let mut pending = Some(PendingScrollRestore {
+            key: key.clone(),
+            target: 900.0,
+            created_generation: 4,
+            wait_ticks: 0,
+        });
+        assert_eq!(
+            step_main_scroll_restore(&mut pending, &key, 4, 600.0, 900.0),
+            MainScrollRestoreStep::Waiting
+        );
+        assert_eq!(
+            step_main_scroll_restore(&mut pending, &key, 5, 600.0, 500.0),
+            MainScrollRestoreStep::Apply(500.0)
+        );
+        assert!(pending.is_none());
+        assert_eq!(
+            step_main_scroll_restore(
+                &mut pending,
+                &key,
+                6,
+                600.0,
+                500.0
+            ),
+            MainScrollRestoreStep::Idle
+        );
+
+        // Switching the memory key cancels an obsolete restore.
+        let mut stale = Some(PendingScrollRestore {
+            key: key.clone(),
+            target: 900.0,
+            created_generation: 4,
+            wait_ticks: 0,
+        });
+        assert_eq!(
+            step_main_scroll_restore(&mut stale, &ScrollMemoryKey::Search, 5, 600.0, 900.0),
+            MainScrollRestoreStep::Cancelled
+        );
+        assert!(stale.is_none());
+
+        // A background/minimized switch can tick many times before the target
+        // page prepaints; waiting must not time out and drop the restore.
+        let mut hidden = Some(PendingScrollRestore {
+            key: key.clone(),
+            target: 900.0,
+            created_generation: 4,
+            wait_ticks: MAIN_SCROLL_RESTORE_MAX_WAIT_TICKS,
+        });
+        assert_eq!(
+            step_main_scroll_restore(&mut hidden, &key, 4, 600.0, 0.0),
+            MainScrollRestoreStep::Waiting
+        );
+        assert!(hidden.is_some());
+        assert_eq!(
+            step_main_scroll_restore(&mut hidden, &key, 5, 600.0, 900.0),
+            MainScrollRestoreStep::Apply(900.0)
+        );
+
+        // If the target page prepaints but never produces a usable viewport,
+        // give up after the bounded post-layout wait.
+        let mut stalled = Some(PendingScrollRestore {
+            key: key.clone(),
+            target: 900.0,
+            created_generation: 4,
+            wait_ticks: MAIN_SCROLL_RESTORE_MAX_WAIT_TICKS,
+        });
+        assert_eq!(
+            step_main_scroll_restore(&mut stalled, &key, 5, 0.0, 900.0),
+            MainScrollRestoreStep::Cancelled
+        );
+        assert!(stalled.is_none());
+    }
+
+    #[test]
+    fn scrollbar_thumb_and_drag_geometry() {
+        // Content shorter than the viewport draws no thumb.
+        assert_eq!(scrollbar_thumb_geometry(400.0, 400.0, 0.0, 4.0), None);
+        assert_eq!(scrollbar_thumb_geometry(400.0, 200.0, 0.0, 4.0), None);
+        // Thumb height = vp^2 / content, min 32, at top.
+        let (top, h) = scrollbar_thumb_geometry(400.0, 800.0, 0.0, 4.0).unwrap();
+        assert_eq!(top, 4.0);
+        assert_eq!(h, 200.0);
+        // At max offset the thumb sits at the bottom of the track.
+        let (top, _) = scrollbar_thumb_geometry(400.0, 800.0, 400.0, 4.0).unwrap();
+        assert!((top + h - (400.0 - 4.0)).abs() < 0.01);
+        // Very long content clamps thumb to the 32px minimum.
+        let (_, h) = scrollbar_thumb_geometry(400.0, 100_000.0, 0.0, 4.0).unwrap();
+        assert_eq!(h, 32.0);
+        // Drag mapping round-trips the grab offset.
+        let dragged = scrollbar_drag_offset(204.0, 100.0, 400.0, 800.0, 50.0, 4.0).unwrap();
+        assert!(dragged > 0.0 && dragged < 400.0);
+        assert_eq!(
+            scrollbar_drag_offset(204.0, 100.0, 400.0, 400.0, 50.0, 4.0),
+            None
+        );
+    }
+
+    #[test]
+    fn sticky_header_pins_once_scrolled_past_its_content_top() {
+        assert!(!sticky_header_is_pinned(120.0, 0.0));
+        assert!(!sticky_header_is_pinned(120.0, 60.0));
+        assert!(sticky_header_is_pinned(120.0, 120.0));
+        assert!(sticky_header_is_pinned(120.0, 300.0));
+        assert!(!sticky_header_is_pinned(0.0, 0.0));
+        assert_eq!(offset_from_scroll_y(-80.0), 80.0);
+        assert_eq!(offset_from_scroll_y(20.0), 0.0);
+        assert_eq!(offset_from_scroll_y(f32::NAN), 0.0);
     }
 }

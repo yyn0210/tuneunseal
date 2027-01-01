@@ -4,12 +4,14 @@ use crate::app::TuneUnsealApp;
 use crate::legal::{self, LegalDoc};
 use crate::state::*;
 use crate::theme::*;
-use crate::views::chrome::{empty_state, placeholder_cover, small_label};
+use crate::views::chrome::{empty_state, placeholder_cover, scroll_empty_state, small_label};
+use crate::views::scroll::MainScrollBackend;
+use crate::widgets::scrollbar::scroll_shadow_top;
 use crate::widgets::{icon, icon_button};
 use gpui::{
     canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, size,
-    transparent_black, AnyElement, Bounds, Context, Div, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Stateful, Window,
+    transparent_black, uniform_list, AnyElement, Bounds, Context, Div, FontWeight, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, ScrollEvent, Stateful, Window,
 };
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -35,7 +37,9 @@ fn eq_gain_from_y(y: Pixels, bounds: Bounds<Pixels>) -> f32 {
 impl TuneUnsealApp {
     // ------------------------------------------------------------------ shared helpers
 
-    pub(crate) fn page(&self, id: &'static str, _colors: &ThemeColors) -> Stateful<Div> {
+    /// Outer fixed page column (no scrolling): page header + single scroll
+    /// viewport. Used by all D/L/S page models (design §12.3).
+    pub(crate) fn page_shell(&self, id: &'static str) -> Stateful<Div> {
         div()
             .id(id)
             .flex()
@@ -43,10 +47,351 @@ impl TuneUnsealApp {
             .flex_1()
             .min_h(px(0.))
             .min_w(px(0.))
+    }
+
+    /// Fixed page-header band with 1px divider and optional scrolling shadow.
+    /// Wheel events over the fixed header forward to the main scroll viewport.
+    pub(crate) fn page_band(
+        &self,
+        id: &'static str,
+        content: impl IntoElement,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(id)
+            .relative()
+            .flex_none()
+            .px(px(PAGE_PADDING_X))
+            .pt(px(PAGE_PADDING_Y))
+            .pb(px(SPACE_LG))
+            .border_b_1()
+            .border_color(colors.border_subtle)
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                this.forward_scroll(ScrollRegion::Main, event, window, cx);
+            }))
+            .child(content)
+    }
+
+    /// Fixed table-header band (L model), separated from rows by the header's
+    /// own 1px divider and showing a 6px shadow once rows scroll beneath.
+    fn table_header_band(
+        &self,
+        id: &'static str,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(id)
+            .relative()
+            .flex_none()
+            .px(px(PAGE_PADDING_X))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                this.forward_scroll(ScrollRegion::Main, event, window, cx);
+            }))
+            .child(self.table_header(colors))
+    }
+
+    /// Single main scroll viewport for document pages (D model).
+    fn main_scroll_area(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+        content: impl IntoElement,
+    ) -> Div {
+        let colors = self.colors();
+        let handle = self.main_scroll.clone();
+        let scroll = div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .scrollbar_width(px(0.))
+            .track_scroll(&handle)
+            .on_scroll(cx.listener(|this, _event: &ScrollEvent, _window, cx| {
+                this.on_region_scroll(ScrollRegion::Main, cx);
+            }))
+            .child(content);
+        let mut viewport = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .child(scroll)
+            .child(self.main_scroll_layout_probe());
+        if self.scroll_model(ScrollRegion::Main).offset > 0.5 {
+            viewport = viewport.child(scroll_shadow_top(&colors));
+        }
+        if let Some(bar) = self.scrollbar_overlay_for(
+            ScrollRegion::Main,
+            "main-scrollbar",
+            &colors,
+            cx,
+        ) {
+            viewport = viewport.child(bar);
+        }
+        viewport
+    }
+
+    /// Plugin action output viewport: capped at 320px, locally scrollable with
+    /// its own overlay scrollbar; wheel events never chain to the page (§12.3).
+    fn plugin_output_view(
+        &self,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+        output: String,
+    ) -> Div {
+        let scroll = div()
+            .id("plugin-action-output")
+            .max_h(px(320.))
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .pr(px(12.))
+            .scrollbar_width(px(0.))
+            .track_scroll(&self.plugin_output_scroll)
+            .text_size(px(12.))
+            .text_color(colors.text_secondary)
+            .child(output)
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                this.on_local_scroll(ScrollRegion::PluginOutput, event, window, cx);
+            }));
+        let mut wrapper = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .max_h(px(320.))
+            .min_h(px(0.))
+            .child(scroll);
+        if let Some(bar) = self.scrollbar_overlay_for(
+            ScrollRegion::PluginOutput,
+            "plugin-output-scrollbar",
+            colors,
+            cx,
+        ) {
+            wrapper = wrapper.child(bar);
+        }
+        wrapper
+    }
+
+    fn document_body(&self) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w(px(0.))
             .gap(px(SPACE_LG + SPACE_XS))
             .px(px(PAGE_PADDING_X))
-            .py(px(PAGE_PADDING_Y))
-            .overflow_y_scroll()
+            .pt(px(SPACE_LG))
+            .pb(px(PAGE_PADDING_Y))
+    }
+
+    /// Document page (D model): fixed header band + single scrollable body.
+    fn document_page(
+        &self,
+        page_id: &'static str,
+        scroll_id: &'static str,
+        header: Div,
+        body: Div,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = self.colors();
+        self.switch_main_backend(MainScrollBackend::Div);
+        self.main_sticky_height.set(0.0);
+        let band = self.page_band(page_id, header, &colors, cx);
+        self.page_shell(page_id)
+            .child(band)
+            .child(self.main_scroll_area(scroll_id, cx, body))
+            .into_any_element()
+    }
+
+    /// Document page whose scroll body is only an empty/loading/error panel
+    /// placed 24px below the viewport top (design §12.3).
+    #[allow(clippy::too_many_arguments)]
+    fn document_empty_page(
+        &self,
+        page_id: &'static str,
+        scroll_id: &'static str,
+        header: Div,
+        icon_name: &str,
+        title: &str,
+        hint: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = self.colors();
+        let body = div()
+            .px(px(PAGE_PADDING_X))
+            .pt(px(EMPTY_STATE_TOP_GAP))
+            .pb(px(PAGE_PADDING_Y))
+            .child(scroll_empty_state(icon_name, title, hint, &colors));
+        self.document_page(page_id, scroll_id, header, body, cx)
+    }
+
+    /// Scrollable rows viewport for L-model list pages. Uses `uniform_list`
+    /// once visible rows exceed the virtualization threshold (design §12.5).
+    fn list_rows_viewport(
+        &self,
+        tracks: &[Track],
+        context: PlayContext,
+        remove_playlist: Option<String>,
+        empty: (&str, &str, &str),
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let use_virtual = !tracks.is_empty() && should_virtualize_rows(tracks.len());
+        self.switch_main_backend(if use_virtual {
+            MainScrollBackend::Uniform
+        } else {
+            MainScrollBackend::Div
+        });
+        let mut viewport = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.));
+        if tracks.is_empty() {
+            let body = div()
+                .px(px(PAGE_PADDING_X))
+                .pt(px(EMPTY_STATE_TOP_GAP))
+                .pb(px(PAGE_PADDING_Y))
+                .child(scroll_empty_state(empty.0, empty.1, empty.2, colors));
+            let scroll = div()
+                .id("main-list-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .scrollbar_width(px(0.))
+                .track_scroll(&self.main_scroll)
+                .on_scroll(cx.listener(|this, _event: &ScrollEvent, _window, cx| {
+                    this.on_region_scroll(ScrollRegion::Main, cx);
+                }))
+                .child(body);
+            viewport = viewport.child(scroll);
+        } else if use_virtual {
+            let entity = cx.entity();
+            let tracks_owned = tracks.to_vec();
+            let mut list = uniform_list(
+                "virtual-track-list",
+                tracks_owned.len(),
+                move |range, _window, cx| {
+                    entity.update(cx, |this, cx| {
+                        range
+                            .map(|index| {
+                                let track = tracks_owned[index].clone();
+                                let row = this.track_row(
+                                    cx,
+                                    index,
+                                    &track,
+                                    context.clone(),
+                                    remove_playlist.clone(),
+                                );
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .h(px(58.))
+                                    .px(px(PAGE_PADDING_X))
+                                    .pb(px(2.))
+                                    .child(row)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                },
+            )
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .w_full()
+            .track_scroll(&self.main_uniform_scroll)
+            .on_scroll(cx.listener(|this, _event: &ScrollEvent, _window, cx| {
+                this.on_region_scroll(ScrollRegion::Main, cx);
+            }));
+            list.style().restrict_scroll_to_axis = Some(true);
+            viewport = viewport.child(list);
+        } else {
+            let rows = self.track_list(cx, tracks, context, remove_playlist);
+            let body = div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w_full()
+                .min_w(px(0.))
+                .px(px(PAGE_PADDING_X))
+                .pt(px(6.))
+                .pb(px(PAGE_PADDING_Y))
+                .child(rows);
+            let scroll = div()
+                .id("main-list-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .scrollbar_width(px(0.))
+                .track_scroll(&self.main_scroll)
+                .on_scroll(cx.listener(|this, _event: &ScrollEvent, _window, cx| {
+                    this.on_region_scroll(ScrollRegion::Main, cx);
+                }))
+                .child(body);
+            viewport = viewport.child(scroll);
+        }
+        viewport = viewport.child(self.main_scroll_layout_probe());
+        if self.scroll_model(ScrollRegion::Main).offset > 0.5 {
+            viewport = viewport.child(scroll_shadow_top(colors));
+        }
+        if let Some(bar) =
+            self.scrollbar_overlay_for(ScrollRegion::Main, "main-scrollbar", colors, cx)
+        {
+            viewport = viewport.child(bar);
+        }
+        viewport
+    }
+
+    /// Complete L-model page: fixed header band + fixed table header + row
+    /// scroll viewport (empty/loading state lives inside the scroll viewport).
+    #[allow(clippy::too_many_arguments)]
+    fn list_page(
+        &self,
+        page_id: &'static str,
+        header_content: Div,
+        tracks: &[Track],
+        context: PlayContext,
+        remove_playlist: Option<String>,
+        empty: (&str, &str, &str),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = self.colors();
+        let use_virtual = !tracks.is_empty() && should_virtualize_rows(tracks.len());
+        self.switch_main_backend(if use_virtual {
+            MainScrollBackend::Uniform
+        } else {
+            MainScrollBackend::Div
+        });
+        self.main_sticky_height.set(0.0);
+        let band = self.page_band(page_id, header_content, &colors, cx);
+        let table_band = self.table_header_band("main-list-table-header", &colors, cx);
+        let rows = self.list_rows_viewport(tracks, context, remove_playlist, empty, &colors, cx);
+        self.page_shell(page_id)
+            .child(band)
+            .child(table_band)
+            .child(rows)
+            .into_any_element()
     }
 
     fn card(&self, colors: &ThemeColors) -> Div {
@@ -740,11 +1085,23 @@ impl TuneUnsealApp {
             recent_section = recent_section.child(grid);
         }
 
-        self.page("page-home", &colors)
+        self.switch_main_backend(MainScrollBackend::Div);
+        self.main_sticky_height.set(0.0);
+        let body = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w(px(0.))
+            .gap(px(SPACE_LG + SPACE_XS))
+            .px(px(PAGE_PADDING_X))
+            .py(px(PAGE_PADDING_Y))
             .child(hero)
             .child(stats)
             .child(section_header)
-            .child(recent_section)
+            .child(recent_section);
+        self.page_shell("page-home")
+            .child(self.main_scroll_area("page-home-scroll", cx, body))
             .into_any_element()
     }
 
@@ -824,170 +1181,197 @@ impl TuneUnsealApp {
                     .when(!active, |s| s.hover(move |s| s.text_color(colors.text)))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.library_tab = tab;
-                        cx.notify();
+                        this.on_library_tab_change(tab, cx);
                     })),
             );
         }
 
-        let mut container = self.page("page-library", &colors).child(header).child(tabs);
+        let top = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(SPACE_MD))
+            .child(header)
+            .child(tabs);
 
-        if self.library.tracks.is_empty() {
-            return container.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .flex_col()
-                    .h(px(320.))
-                    .rounded(px(RADIUS_LG))
-                    .bg(colors.surface)
-                    .border_1()
-                    .border_color(colors.border_subtle)
-                    .child(empty_state(
-                        "disc",
-                        "本地曲库为空",
-                        "添加音乐文件夹以扫描本地歌曲",
-                        &colors,
-                    )),
-            )
-            .into_any_element();
+        if self.library_tab == LibraryTab::Songs {
+            return self.list_page(
+                "page-library",
+                top,
+                &self.library.tracks,
+                PlayContext::Library,
+                None,
+                (
+                    "disc",
+                    "本地曲库为空",
+                    "添加音乐文件夹以扫描本地歌曲",
+                ),
+                cx,
+            );
         }
 
-        match self.library_tab {
-            LibraryTab::Songs => {
-                container = container
-                    .child(self.table_header(&colors))
-                    .child(self.track_list(cx, &self.library.tracks, PlayContext::Library, None));
-            }
-            LibraryTab::Albums => {
-                let mut albums: BTreeMap<String, (String, Vec<Track>)> = BTreeMap::new();
-                for track in &self.library.tracks {
-                    if track.album.trim().is_empty() {
-                        continue;
+        self.switch_main_backend(MainScrollBackend::Div);
+        self.main_sticky_height.set(0.0);
+        let band = self.page_band("page-library-header", top, &colors, cx);
+        let body = if self.library.tracks.is_empty() {
+            div()
+                .px(px(PAGE_PADDING_X))
+                .pt(px(EMPTY_STATE_TOP_GAP))
+                .pb(px(PAGE_PADDING_Y))
+                .child(scroll_empty_state(
+                    "disc",
+                    "本地曲库为空",
+                    "添加音乐文件夹以扫描本地歌曲",
+                    &colors,
+                ))
+        } else {
+            match self.library_tab {
+                LibraryTab::Songs => unreachable!(),
+                LibraryTab::Albums => {
+                    let mut albums: BTreeMap<String, (String, Vec<Track>)> = BTreeMap::new();
+                    for track in &self.library.tracks {
+                        if track.album.trim().is_empty() {
+                            continue;
+                        }
+                        let entry = albums
+                            .entry(track.album.clone())
+                            .or_insert_with(|| (track.artist.clone(), Vec::new()));
+                        entry.1.push(track.clone());
                     }
-                    let entry = albums
-                        .entry(track.album.clone())
-                        .or_insert_with(|| (track.artist.clone(), Vec::new()));
-                    entry.1.push(track.clone());
-                }
-                if albums.is_empty() {
-                    container = container.child(empty_state(
-                        "disc",
-                        "还没有专辑信息",
-                        "刷新曲库或补充音频标签后显示",
-                        &colors,
-                    ));
-                } else {
-                    let mut grid = div().flex().flex_row().flex_wrap().gap(px(14.)).flex_none();
-                    for (name, (artist, tracks)) in albums {
-                        let first = tracks.first().cloned();
-                        let album_name = name.clone();
-                        let count = tracks.len();
-                        let card = div()
-                            .id(format!("album-card-{name}"))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .w(px(176.))
-                            .p(px(8.))
-                            .rounded(px(RADIUS_LG))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(colors.hover))
-                            .child(match &first {
-                                Some(t) => self.track_cover(t, 160.),
-                                None => placeholder_cover(&name, 160., &colors),
-                            })
-                            .child(
-                                div()
-                                    .px(px(2.))
-                                    .pt(px(2.))
-                                    .truncate()
-                                    .text_size(px(13.5))
-                                    .text_color(colors.text)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .px(px(2.))
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(colors.muted)
-                                    .child(format!("{} · {count} 首", if artist.is_empty() { "未知歌手" } else { &artist })),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.on_nav(View::Album(album_name.clone()), window, cx)
-                            }));
-                        grid = grid.child(card);
-                    }
-                    container = container.child(grid);
-                }
-            }
-            LibraryTab::Artists => {
-                let mut artists: BTreeMap<String, usize> = BTreeMap::new();
-                for track in &self.library.tracks {
-                    if track.artist.trim().is_empty() {
-                        continue;
-                    }
-                    *artists.entry(track.artist.clone()).or_insert(0) += 1;
-                }
-                if artists.is_empty() {
-                    container = container.child(empty_state(
-                        "music",
-                        "还没有歌手信息",
-                        "刷新曲库或补充音频标签后显示",
-                        &colors,
-                    ));
-                } else {
-                    let mut list = div().flex().flex_col().gap(px(4.)).flex_none();
-                    for (artist, count) in artists {
-                        let initial = artist.chars().next().unwrap_or('?').to_string();
-                        let artist_name = artist.clone();
-                        list = list.child(
-                            div()
-                                .id(format!("artist-row-{artist}"))
+                    if albums.is_empty() {
+                        div()
+                            .px(px(PAGE_PADDING_X))
+                            .pt(px(EMPTY_STATE_TOP_GAP))
+                            .pb(px(PAGE_PADDING_Y))
+                            .child(scroll_empty_state(
+                                "disc",
+                                "还没有专辑信息",
+                                "刷新曲库或补充音频标签后显示",
+                                &colors,
+                            ))
+                    } else {
+                        let mut grid = div().flex().flex_row().flex_wrap().gap(px(14.)).flex_none();
+                        for (name, (artist, tracks)) in albums {
+                            let first = tracks.first().cloned();
+                            let album_name = name.clone();
+                            let count = tracks.len();
+                            let card = div()
+                                .id(format!("album-card-{name}"))
                                 .flex()
-                                .items_center()
-                                .gap(px(12.))
-                                .h(px(56.))
-                                .px(px(10.))
-                                .rounded(px(RADIUS_MD))
+                                .flex_col()
+                                .gap(px(6.))
+                                .w(px(176.))
+                                .p(px(8.))
+                                .rounded(px(RADIUS_LG))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(colors.hover))
+                                .child(match &first {
+                                    Some(t) => self.track_cover(t, 160.),
+                                    None => placeholder_cover(&name, 160., &colors),
+                                })
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(40.))
-                                        .rounded(px(20.))
-                                        .bg(colors.accent_soft)
-                                        .border_1()
-                                        .border_color(colors.accent_border)
-                                        .text_color(colors.accent)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(initial),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .px(px(2.))
+                                        .pt(px(2.))
+                                        .truncate()
+                                        .text_size(px(13.5))
                                         .text_color(colors.text)
-                                        .child(artist),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(name),
                                 )
-                                .child(div().flex_1())
-                                .child(small_label(format!("{count} 首歌曲"), colors.muted))
+                                .child(
+                                    div()
+                                        .px(px(2.))
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(colors.muted)
+                                        .child(format!(
+                                            "{} · {count} 首",
+                                            if artist.is_empty() { "未知歌手" } else { &artist }
+                                        )),
+                                )
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.on_nav(View::Artist(artist_name.clone()), window, cx)
-                                })),
-                        );
+                                    this.on_nav(View::Album(album_name.clone()), window, cx)
+                                }));
+                            grid = grid.child(card);
+                        }
+                        self.document_body().child(grid)
                     }
-                    container = container.child(list);
+                }
+                LibraryTab::Artists => {
+                    let mut artists: BTreeMap<String, usize> = BTreeMap::new();
+                    for track in &self.library.tracks {
+                        if track.artist.trim().is_empty() {
+                            continue;
+                        }
+                        *artists.entry(track.artist.clone()).or_insert(0) += 1;
+                    }
+                    if artists.is_empty() {
+                        div()
+                            .px(px(PAGE_PADDING_X))
+                            .pt(px(EMPTY_STATE_TOP_GAP))
+                            .pb(px(PAGE_PADDING_Y))
+                            .child(scroll_empty_state(
+                                "music",
+                                "还没有歌手信息",
+                                "刷新曲库或补充音频标签后显示",
+                                &colors,
+                            ))
+                    } else {
+                        let mut list = div().flex().flex_col().gap(px(4.)).flex_none();
+                        for (artist, count) in artists {
+                            let initial = artist.chars().next().unwrap_or('?').to_string();
+                            let artist_name = artist.clone();
+                            list = list.child(
+                                div()
+                                    .id(format!("artist-row-{artist}"))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .h(px(56.))
+                                    .px(px(10.))
+                                    .rounded(px(RADIUS_MD))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(colors.hover))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(40.))
+                                            .rounded(px(20.))
+                                            .bg(colors.accent_soft)
+                                            .border_1()
+                                            .border_color(colors.accent_border)
+                                            .text_color(colors.accent)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(initial),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors.text)
+                                            .child(artist),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(small_label(format!("{count} 首歌曲"), colors.muted))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.on_nav(View::Artist(artist_name.clone()), window, cx)
+                                    })),
+                            );
+                        }
+                        self.document_body().child(list)
+                    }
                 }
             }
-        }
-        container.into_any_element()
+        };
+
+        self.page_shell("page-library")
+            .child(band)
+            .child(self.main_scroll_area("page-library-scroll", cx, body))
+            .into_any_element()
     }
 
     // ------------------------------------------------------------------ collections
@@ -1005,37 +1389,34 @@ impl TuneUnsealApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = self.colors();
-        let mut container = self
-            .page("page-collection", &colors)
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .justify_between()
+            .child(self.page_header(
+                title,
+                &format!("{subtitle} · 共 {} 首", tracks.len()),
+                &colors,
+            ))
             .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_end()
-                    .justify_between()
-                    .child(self.page_header(
-                        title,
-                        &format!("{subtitle} · 共 {} 首", tracks.len()),
-                        &colors,
-                    ))
-                    .child(
-                        self.button("collection-play-all", "播放全部", true, &colors)
-                            .on_click(cx.listener({
-                                let context = context.clone();
-                                move |this, _, _window, cx| {
-                                    this.play_context_start(context.clone(), cx)
-                                }
-                            })),
-                    ),
+                self.button("collection-play-all", "播放全部", true, &colors)
+                    .on_click(cx.listener({
+                        let context = context.clone();
+                        move |this, _, _window, cx| {
+                            this.play_context_start(context.clone(), cx)
+                        }
+                    })),
             );
-        if tracks.is_empty() {
-            container = container.child(empty_state(empty_icon, empty_title, empty_hint, &colors));
-        } else {
-            container = container
-                .child(self.table_header(&colors))
-                .child(self.track_list(cx, &tracks, context, None));
-        }
-        container.into_any_element()
+        self.list_page(
+            "page-collection",
+            header,
+            &tracks,
+            context,
+            None,
+            (empty_icon, empty_title, empty_hint),
+            cx,
+        )
     }
 
     // ------------------------------------------------------------------ search
@@ -1044,49 +1425,46 @@ impl TuneUnsealApp {
         let colors = self.colors();
         let query = self.last_search_text.trim().to_string();
         if query.is_empty() {
-            return self
-                .page("page-search", &colors)
-                .child(self.page_header("搜索", "在顶部搜索框输入歌曲、歌手或专辑名", &colors))
-                .child(empty_state(
-                    "search",
-                    "输入关键词开始搜索",
-                    "支持按标题、歌手、专辑大小写不敏感匹配",
-                    &colors,
-                ))
-                .into_any_element();
+            return self.document_empty_page(
+                "page-search",
+                "page-search-scroll",
+                self.page_header("搜索", "在顶部搜索框输入歌曲、歌手或专辑名", &colors),
+                "search",
+                "输入关键词开始搜索",
+                "支持按标题、歌手、专辑大小写不敏感匹配",
+                cx,
+            );
         }
         let results = search_tracks(&self.library.tracks, &query);
-        let mut container = self.page("page-search", &colors).child(
-            div()
-                .flex()
-                .flex_none()
-                .items_end()
-                .justify_between()
-                .child(self.page_header(
-                    "搜索结果",
-                    &format!("“{query}” · 共 {} 首", results.len()),
-                    &colors,
-                ))
-                .child(
-                    self.button("search-play-all", "播放全部", true, &colors)
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.play_context_start(PlayContext::Search, cx)
-                        })),
-                ),
-        );
-        if results.is_empty() {
-            container = container.child(empty_state(
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .justify_between()
+            .child(self.page_header(
+                "搜索结果",
+                &format!("“{query}” · 共 {} 首", results.len()),
+                &colors,
+            ))
+            .child(
+                self.button("search-play-all", "播放全部", true, &colors)
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.play_context_start(PlayContext::Search, cx)
+                    })),
+            );
+        self.list_page(
+            "page-search",
+            header,
+            &results,
+            PlayContext::Search,
+            None,
+            (
                 "search",
                 "没有找到歌曲",
                 "换个关键词试试，或检查本地曲库是否包含相关歌曲",
-                &colors,
-            ));
-        } else {
-            container = container
-                .child(self.table_header(&colors))
-                .child(self.track_list(cx, &results, PlayContext::Search, None));
-        }
-        container.into_any_element()
+            ),
+            cx,
+        )
     }
 
     // ------------------------------------------------------------------ playlist / album detail helpers
@@ -1094,92 +1472,87 @@ impl TuneUnsealApp {
     fn page_playlist(&self, playlist_id: &str, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors();
         let Some(playlist) = self.playlists.iter().find(|p| p.id == playlist_id).cloned() else {
-            return self
-                .page("page-playlist", &colors)
-                .child(self.page_header("歌单", "歌单不存在或已被删除", &colors))
-                .child(empty_state(
-                    "playlist",
-                    "歌单不存在",
-                    "它可能已被删除，请返回本地音乐",
-                    &colors,
-                ))
-                .into_any_element();
+            return self.document_empty_page(
+                "page-playlist",
+                "page-playlist-scroll",
+                self.page_header("歌单", "歌单不存在或已被删除", &colors),
+                "playlist",
+                "歌单不存在",
+                "它可能已被删除，请返回本地音乐",
+                cx,
+            );
         };
         let context = PlayContext::Playlist(playlist.id.clone());
         let tracks = self.tracks_for_context(&context);
-        let mut container = self
-            .page("page-playlist", &colors)
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .justify_between()
+            .child(self.page_header(
+                &playlist.name,
+                &format!("歌单 · 共 {} 首歌曲", tracks.len()),
+                &colors,
+            ))
             .child(
                 div()
                     .flex()
-                    .flex_none()
-                    .items_end()
-                    .justify_between()
-                    .child(self.page_header(
-                        &playlist.name,
-                        &format!("歌单 · 共 {} 首歌曲", tracks.len()),
-                        &colors,
-                    ))
+                    .items_center()
+                    .gap(px(8.))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                self.button("playlist-play-all", "播放全部", true, &colors)
-                                    .on_click(cx.listener({
-                                        let context = context.clone();
-                                        move |this, _, _window, cx| {
-                                            this.play_context_start(context.clone(), cx)
-                                        }
-                                    })),
-                            )
-                            .child(
-                                self.button("playlist-rename", "重命名", false, &colors)
-                                    .on_click(cx.listener({
-                                        let playlist_id = playlist.id.clone();
-                                        move |this, _, window, cx| {
-                                            this.open_rename_playlist_modal(
-                                                &playlist_id,
-                                                window,
-                                                cx,
-                                            )
-                                        }
-                                    })),
-                            )
-                            .child(
-                                self.button("playlist-export", "导出 M3U", false, &colors)
-                                    .on_click(cx.listener({
-                                        let playlist_id = playlist.id.clone();
-                                        move |this, _, _window, cx| {
-                                            this.export_playlist_m3u(&playlist_id, cx)
-                                        }
-                                    })),
-                            )
-                            .child(
-                                self.button("playlist-delete", "删除歌单", false, &colors)
-                                    .on_click(cx.listener({
-                                        let playlist_id = playlist.id.clone();
-                                        move |this, _, window, cx| {
-                                            this.delete_playlist(&playlist_id, window, cx)
-                                        }
-                                    })),
-                            ),
+                        self.button("playlist-play-all", "播放全部", true, &colors)
+                            .on_click(cx.listener({
+                                let context = context.clone();
+                                move |this, _, _window, cx| {
+                                    this.play_context_start(context.clone(), cx)
+                                }
+                            })),
+                    )
+                    .child(
+                        self.button("playlist-rename", "重命名", false, &colors)
+                            .on_click(cx.listener({
+                                let playlist_id = playlist.id.clone();
+                                move |this, _, window, cx| {
+                                    this.open_rename_playlist_modal(
+                                        &playlist_id,
+                                        window,
+                                        cx,
+                                    )
+                                }
+                            })),
+                    )
+                    .child(
+                        self.button("playlist-export", "导出 M3U", false, &colors)
+                            .on_click(cx.listener({
+                                let playlist_id = playlist.id.clone();
+                                move |this, _, _window, cx| {
+                                    this.export_playlist_m3u(&playlist_id, cx)
+                                }
+                            })),
+                    )
+                    .child(
+                        self.button("playlist-delete", "删除歌单", false, &colors)
+                            .on_click(cx.listener({
+                                let playlist_id = playlist.id.clone();
+                                move |this, _, window, cx| {
+                                    this.delete_playlist(&playlist_id, window, cx)
+                                }
+                            })),
                     ),
             );
-        if tracks.is_empty() {
-            container = container.child(empty_state(
+        self.list_page(
+            "page-playlist",
+            header,
+            &tracks,
+            context,
+            Some(playlist.id.clone()),
+            (
                 "playlist",
                 "歌单还是空的",
                 "在歌曲列表中点击「添加到歌单」把喜欢的歌加进来",
-                &colors,
-            ));
-        } else {
-            container = container
-                .child(self.table_header(&colors))
-                .child(self.track_list(cx, &tracks, context, Some(playlist.id.clone())));
-        }
-        container.into_any_element()
+            ),
+            cx,
+        )
     }
 
     // ------------------------------------------------------------------ built-in online search
@@ -2021,7 +2394,13 @@ impl TuneUnsealApp {
                 .on_click(cx.listener(|this, _, _window, cx| this.install_plugin_pick(cx))),
             );
 
-        let mut page = self.page("page-plugins", &colors).child(header);
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_LG + SPACE_XS))
+            .flex_none()
+            .w_full()
+            .min_w(px(0.));
 
         if let Some(wizard) = &self.plugin_install_wizard {
             page = page.child(self.render_install_wizard(wizard, cx));
@@ -2344,34 +2723,38 @@ impl TuneUnsealApp {
             page = page.child(list);
         }
         page = page.child(self.plugin_audit_section(&colors));
-        page.into_any_element()
+        self.document_page(
+            "page-plugins",
+            "page-plugins-scroll",
+            header,
+            self.document_body().child(page),
+            cx,
+        )
     }
 
     fn page_plugin(&self, plugin_id: &str, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors();
         let Some(manifest) = self.plugin_manifest(plugin_id) else {
-            return self
-                .page("page-plugin", &colors)
-                .child(self.page_header("插件页面", "插件未安装或无效", &colors))
-                .child(empty_state(
-                    "plugin",
-                    "未找到插件",
-                    "请返回「插件管理」确认插件已正确安装",
-                    &colors,
-                ))
-                .into_any_element();
+            return self.document_empty_page(
+                "page-plugin",
+                "page-plugin-scroll",
+                self.page_header("插件页面", "插件未安装或无效", &colors),
+                "plugin",
+                "未找到插件",
+                "请返回「插件管理」确认插件已正确安装",
+                cx,
+            );
         };
         let Some(ui) = manifest.ui.as_ref() else {
-            return self
-                .page("page-plugin", &colors)
-                .child(self.page_header(&manifest.name, "该插件未声明界面", &colors))
-                .child(empty_state(
-                    "plugin",
-                    "没有可显示的页面",
-                    "此插件未声明 ui 配置或页面操作",
-                    &colors,
-                ))
-                .into_any_element();
+            return self.document_empty_page(
+                "page-plugin",
+                "page-plugin-scroll",
+                self.page_header(&manifest.name, "该插件未声明界面", &colors),
+                "plugin",
+                "没有可显示的页面",
+                "此插件未声明 ui 配置或页面操作",
+                cx,
+            );
         };
         let title = ui.display_title(&manifest.name).to_string();
         let subtitle = if manifest.description.trim().is_empty() {
@@ -2380,9 +2763,14 @@ impl TuneUnsealApp {
             manifest.description.clone()
         };
         let enabled = self.plugin_enabled(plugin_id);
-        let mut page = self
-            .page("page-plugin", &colors)
-            .child(self.page_header(&title, &subtitle, &colors));
+        let header = self.page_header(&title, &subtitle, &colors);
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_LG + SPACE_XS))
+            .flex_none()
+            .w_full()
+            .min_w(px(0.));
         if !enabled {
             page = page.child(
                 div()
@@ -2549,15 +2937,7 @@ impl TuneUnsealApp {
                                     if result.ok { "执行成功" } else { "执行失败" }
                                 )),
                         )
-                        .child(
-                            div()
-                                .id("plugin-action-output")
-                                .max_h(px(320.))
-                                .overflow_y_scroll()
-                                .text_size(px(12.))
-                                .text_color(colors.text_secondary)
-                                .child(result.output.clone()),
-                        ),
+                        .child(self.plugin_output_view(&colors, cx, result.output.clone())),
                 );
             }
         }
@@ -2582,7 +2962,13 @@ impl TuneUnsealApp {
                 ),
             );
         }
-        page.into_any_element()
+        self.document_page(
+            "page-plugin",
+            "page-plugin-scroll",
+            header,
+            self.document_body().child(page),
+            cx,
+        )
     }
 
     fn page_equalizer(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2728,6 +3114,7 @@ impl TuneUnsealApp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                        this.slider_dragging = true;
                         if let Some(b) = cell_down.get() {
                             this.set_eq_gain(band, eq_gain_from_y(event.position.y, b), cx);
                         }
@@ -2844,24 +3231,32 @@ impl TuneUnsealApp {
                     ),
             );
 
-        self.page("page-equalizer", &colors)
-            .child(self.page_header(
-                "均衡与音效",
-                "10 段均衡器与 DSP 音效实时作用于播放管线，并随设置自动保存",
-                &colors,
-            ))
-            .child(eq_card)
-            .child(dsp_card)
-            .into_any_element()
+        let header = self.page_header(
+            "均衡与音效",
+            "10 段均衡器与 DSP 音效实时作用于播放管线，并随设置自动保存",
+            &colors,
+        );
+        self.document_page(
+            "page-equalizer",
+            "page-equalizer-scroll",
+            header,
+            self.document_body().child(eq_card).child(dsp_card),
+            cx,
+        )
     }
 
     // ------------------------------------------------------------------ settings
 
     fn page_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors();
-        let mut page = self
-            .page("page-settings", &colors)
-            .child(self.page_header("设置", "外观、系统集成、自动更新、下载与缓存管理", &colors));
+        let header = self.page_header("设置", "外观、系统集成、自动更新、下载与缓存管理", &colors);
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_LG + SPACE_XS))
+            .flex_none()
+            .w_full()
+            .min_w(px(0.));
 
         // Appearance
         let mut theme_row = div().flex().items_center().gap(px(10.));
@@ -3583,6 +3978,12 @@ impl TuneUnsealApp {
             page = page.child(card);
         }
 
-        page.into_any_element()
+        self.document_page(
+            "page-settings",
+            "page-settings-scroll",
+            header,
+            self.document_body().child(page),
+            cx,
+        )
     }
 }

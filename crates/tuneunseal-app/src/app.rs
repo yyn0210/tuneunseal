@@ -3,10 +3,11 @@
 use crate::platform::{self, SystemAction, SystemIntegration};
 use crate::state::*;
 use crate::theme::{theme, ui_font, ThemeColors};
+use crate::views::scroll::{MainScrollBackend, ScrollbarDrag, ScrollbarUiState};
 use crate::widgets::{TextArea, TextInput};
 use gpui::{
     div, prelude::*, px, size, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
-    Pixels, Render, ScrollHandle, Size, Window,
+    Pixels, Render, ScrollHandle, Size, UniformListScrollHandle, Window,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -229,6 +230,35 @@ pub struct TuneUnsealApp {
     pub(crate) immersive_scroll: ScrollHandle,
     pub(crate) immersive_last_active: Cell<Option<usize>>,
     pub(crate) immersive_center_pending: Cell<bool>,
+    pub(crate) scroll_memory: ScrollMemory,
+    pub(crate) scroll_key: ScrollMemoryKey,
+    pub(crate) pending_scroll_restore: Option<PendingScrollRestore>,
+    /// Incremented by the prepaint probe placed after the active main scroll
+    /// container, after GPUI has updated that handle's bounds/max_offset.
+    pub(crate) main_scroll_layout_generation: std::rc::Rc<Cell<u64>>,
+    pub(crate) main_scroll: ScrollHandle,
+    pub(crate) main_uniform_scroll: UniformListScrollHandle,
+    pub(crate) sidebar_scroll: ScrollHandle,
+    pub(crate) queue_scroll: ScrollHandle,
+    pub(crate) plugin_output_scroll: ScrollHandle,
+    pub(crate) modal_scroll: ScrollHandle,
+    pub(crate) scrollbar_ui: BTreeMap<ScrollRegion, ScrollbarUiState>,
+    pub(crate) scrollbar_drag: Option<ScrollbarDrag>,
+    /// True while a progress/volume/EQ slider is being dragged (§12.7):
+    /// wheel scrolling is suppressed until the button is released.
+    pub(crate) slider_dragging: bool,
+    pub(crate) main_scroll_backend: Cell<MainScrollBackend>,
+    pub(crate) main_sticky_height: Cell<f32>,
+    pub(crate) last_pinned_state: Cell<bool>,
+    pub(crate) last_scroll_tick: Instant,
+    pub(crate) last_modal_state: Option<Modal>,
+    pub(crate) rendered_modal: Option<Modal>,
+    pub(crate) pending_sidebar_reveal: Cell<bool>,
+    pub(crate) online_top_block_height: std::rc::Rc<Cell<f32>>,
+    /// Content-relative Y of the online result rows area (measured in prepaint),
+    /// or NaN while unknown. Used to pick the visible row range without waiting
+    /// for the top block to settle.
+    pub(crate) online_rows_top: std::rc::Rc<Cell<f32>>,
     pending_restore_maximize: Option<(f32, f32)>,
     quitting_flag: Arc<AtomicBool>,
     close_to_tray_flag: Arc<AtomicBool>,
@@ -498,7 +528,7 @@ impl TuneUnsealApp {
             lyric_offsets,
             lyrics_scroll: ScrollHandle::new(),
             lyrics_last_active: Cell::new(None),
-            modal: initial_modal,
+            modal: initial_modal.clone(),
             modal_error: None,
             tag_saving: false,
             status_message: None,
@@ -529,6 +559,28 @@ impl TuneUnsealApp {
             immersive_scroll: ScrollHandle::new(),
             immersive_last_active: Cell::new(None),
             immersive_center_pending: Cell::new(false),
+            scroll_memory: ScrollMemory::new(SCROLL_MEMORY_CAPACITY),
+            scroll_key: ScrollMemoryKey::Home,
+            pending_scroll_restore: None,
+            main_scroll_layout_generation: std::rc::Rc::new(Cell::new(0)),
+            main_scroll: ScrollHandle::new(),
+            main_uniform_scroll: UniformListScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
+            queue_scroll: ScrollHandle::new(),
+            plugin_output_scroll: ScrollHandle::new(),
+            modal_scroll: ScrollHandle::new(),
+            scrollbar_ui: BTreeMap::new(),
+            scrollbar_drag: None,
+            slider_dragging: false,
+            main_scroll_backend: Cell::new(MainScrollBackend::Div),
+            main_sticky_height: Cell::new(0.0),
+            last_pinned_state: Cell::new(false),
+            last_scroll_tick: Instant::now(),
+            last_modal_state: initial_modal.clone(),
+            rendered_modal: None,
+            pending_sidebar_reveal: Cell::new(true),
+            online_top_block_height: std::rc::Rc::new(Cell::new(0.0)),
+            online_rows_top: std::rc::Rc::new(Cell::new(f32::NAN)),
             pending_restore_maximize: None,
             quitting_flag,
             close_to_tray_flag,
@@ -543,6 +595,13 @@ impl TuneUnsealApp {
         };
         let mut app = app;
         app.sync_plugin_caches(cx);
+
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.end_pointer_interactions(cx);
+            }
+        })
+        .detach();
 
         cx.spawn(async move |this, cx| {
             loop {
@@ -740,8 +799,17 @@ impl TuneUnsealApp {
         }
         self.nav_history.push(view.clone());
         self.nav_pos = self.nav_history.len() - 1;
+        let key = scroll_key_for_view(&view, self.library_tab);
+        let leaving_plugin = matches!(&self.view, View::PluginPage(id) if !matches!(&view, View::PluginPage(next) if next == id));
+        let prev_view = self.view.clone();
         self.view = view;
         self.sync_online_page_runtime();
+        self.pending_sidebar_reveal.set(true);
+        if leaving_plugin || matches!(prev_view, View::PluginPage(_)) {
+            self.plugin_output_scroll
+                .set_offset(gpui::point(px(0.), px(0.)));
+        }
+        self.begin_main_scroll_context(key, false);
     }
 
     /// Expanding the online-search settings panel is runtime-only and resets
@@ -751,14 +819,23 @@ impl TuneUnsealApp {
         if self.view != View::OnlineSearch {
             self.online_settings_expanded = false;
             self.online_focus_handles.borrow_mut().clear();
+            // The sticky-header threshold is only valid while the online page
+            // is mounted; drop it so other pages never reuse a stale height.
+            self.online_top_block_height.set(0.0);
+            self.online_rows_top.set(f32::NAN);
+            self.last_pinned_state.set(false);
         }
     }
 
     pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.nav_pos > 0 {
             self.nav_pos -= 1;
-            self.view = self.nav_history[self.nav_pos].clone();
+            let view = self.nav_history[self.nav_pos].clone();
+            let key = scroll_key_for_view(&view, self.library_tab);
+            self.view = view;
             self.sync_online_page_runtime();
+            self.pending_sidebar_reveal.set(true);
+            self.begin_main_scroll_context(key, false);
             let _ = window.focus(&self.root_focus, cx);
             cx.notify();
         }
@@ -767,8 +844,12 @@ impl TuneUnsealApp {
     pub fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.nav_pos + 1 < self.nav_history.len() {
             self.nav_pos += 1;
-            self.view = self.nav_history[self.nav_pos].clone();
+            let view = self.nav_history[self.nav_pos].clone();
+            let key = scroll_key_for_view(&view, self.library_tab);
+            self.view = view;
             self.sync_online_page_runtime();
+            self.pending_sidebar_reveal.set(true);
+            self.begin_main_scroll_context(key, false);
             let _ = window.focus(&self.root_focus, cx);
             cx.notify();
         }
@@ -841,7 +922,7 @@ impl TuneUnsealApp {
         }
     }
 
-    fn text_input_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+    pub(crate) fn text_input_focused(&self, window: &Window, cx: &gpui::App) -> bool {
         [
             &self.search_input,
             &self.online_query_input,
@@ -998,13 +1079,62 @@ impl TuneUnsealApp {
         online_focus_order(&self.online_focus_order_input())
     }
 
+    /// Scroll a keyboard-focused virtualized online result row into the
+    /// visible band before focusing its control. Without this, Tab can reach
+    /// an unmounted row's cached focus handle, leaving GPUI without a dispatch
+    /// path (no focus ring, and subsequent key events are lost).
+    fn reveal_online_focus_row(&mut self, key: &str, rows: &[OnlineFocusRow]) -> bool {
+        if self.view != View::OnlineSearch || !should_virtualize_rows(rows.len()) {
+            return false;
+        }
+        let Some(row_index) = online_focus_row_index(key, rows) else {
+            return false;
+        };
+        let row_heights: Vec<f32> = rows
+            .iter()
+            .map(|row| {
+                let failed = matches!(
+                    self.online_download_states.get(&row.track_key),
+                    Some(OnlineDownloadState::Failed(_))
+                );
+                online_row_height(failed)
+            })
+            .collect();
+        let layout = online_rows_layout(&row_heights, ONLINE_ROW_GAP, crate::theme::PAGE_PADDING_Y);
+        let measured_top = self.online_rows_top.get();
+        let rows_top = if measured_top.is_finite() {
+            measured_top
+        } else {
+            self.online_top_block_height.get() + ONLINE_TABLE_HEADER_HEIGHT + 8.0
+        };
+        let model = self.scroll_model(ScrollRegion::Main);
+        let viewport = OnlineRowViewport {
+            scroll_offset: model.offset,
+            max_offset: model.max_offset,
+            viewport_height: model.viewport_height,
+            sticky_height: self.sticky_height_for(ScrollRegion::Main),
+            rows_top,
+        };
+        let Some(target) = online_reveal_row_offset(viewport, &layout, &row_heights, row_index)
+        else {
+            return false;
+        };
+        if (target - model.offset).abs() <= 0.5 {
+            return false;
+        }
+        self.set_scroll_offset(ScrollRegion::Main, target);
+        self.mark_scroll_activity(ScrollRegion::Main);
+        true
+    }
+
     fn online_focus_next(
         &mut self,
         backwards: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let keys = self.online_focus_order_keys();
+        let input = self.online_focus_order_input();
+        let keys = online_focus_order(&input);
         if keys.is_empty() {
             return;
         }
@@ -1016,12 +1146,11 @@ impl TuneUnsealApp {
         let index = current
             .as_ref()
             .and_then(|focused| handles.iter().position(|handle| handle == focused));
-        let next = match index {
-            Some(index) if backwards => (index + handles.len() - 1) % handles.len(),
-            Some(index) => (index + 1) % handles.len(),
-            None if backwards => handles.len() - 1,
-            None => 0,
+        let Some(next) = online_focus_step_index(handles.len(), index, backwards) else {
+            return;
         };
+        let next_key = keys[next].clone();
+        self.reveal_online_focus_row(&next_key, &input.rows);
         window.focus(&handles[next], cx);
         cx.notify();
     }
@@ -1120,6 +1249,9 @@ impl TuneUnsealApp {
             OnlineKeyAction::Suppress => return,
             OnlineKeyAction::FallThrough => {}
         }
+        if !ctrl && !alt && self.handle_scroll_key(&key, window, cx) {
+            return;
+        }
         let Some(shortcut) = resolve_shortcut(
             &event.keystroke.key,
             ctrl,
@@ -1182,6 +1314,9 @@ impl TuneUnsealApp {
                 }
             }
             Shortcut::Escape => {
+                if self.scrollbar_drag.is_some() || self.slider_dragging {
+                    self.end_pointer_interactions(cx);
+                }
                 if self.modal.is_some() {
                     self.close_modal(window, cx);
                 } else if text_focused {
@@ -1384,6 +1519,8 @@ impl TuneUnsealApp {
     pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
         self.engine.clear_queue();
         self.queue_items.clear();
+        self.queue_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
         self.session_dirty = true;
         self.set_status(StatusMessage::info("已清空播放队列"));
         cx.notify();
@@ -1590,6 +1727,7 @@ impl TuneUnsealApp {
     pub fn toggle_favorite(&mut self, track_id: &str, cx: &mut Context<Self>) {
         playlist::toggle_favorite(&mut self.favorites, track_id);
         let _ = self.store.save_favorites(&self.favorites);
+        self.preserve_main_scroll_for_layout_change(cx);
         cx.notify();
     }
 
@@ -1881,6 +2019,7 @@ impl TuneUnsealApp {
                 }));
                 self.modal = None;
                 let _ = window.focus(&self.root_focus, cx);
+                self.preserve_main_scroll_for_layout_change(cx);
             }
             Err(err) => self.set_status(StatusMessage::error(err.to_string())),
         }
@@ -1888,11 +2027,15 @@ impl TuneUnsealApp {
     }
 
     pub fn delete_playlist(&mut self, playlist_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_memory
+            .remove(&ScrollMemoryKey::Playlist(playlist_id.to_string()));
         if playlist::delete_playlist(&mut self.playlists, playlist_id) {
             let _ = self.store.save_playlists(&self.playlists);
             if self.view == View::Playlist(playlist_id.to_string()) {
                 self.set_view_internal(View::Library);
             }
+            self.scroll_memory
+                .remove(&ScrollMemoryKey::Playlist(playlist_id.to_string()));
             self.set_status(StatusMessage::success("已删除歌单"));
             let _ = window.focus(&self.root_focus, cx);
         }
@@ -1909,6 +2052,7 @@ impl TuneUnsealApp {
             if removed {
                 let _ = self.store.save_playlists(&self.playlists);
                 self.set_status(StatusMessage::info("已从歌单移除"));
+                self.preserve_main_scroll_for_layout_change(cx);
             }
         }
         cx.notify();
@@ -2063,6 +2207,9 @@ impl TuneUnsealApp {
         self.online_selected_tracks.clear();
         self.online_download_states.clear();
         self.online_errors_expanded = None;
+        self.reset_main_scroll_to_top(Some(ScrollMemoryKey::OnlineSearch));
+        self.online_top_block_height.set(0.0);
+        self.online_rows_top.set(f32::NAN);
         self.prune_online_focus_handles();
     }
 
@@ -2076,6 +2223,7 @@ impl TuneUnsealApp {
             self.invalidate_online_search_state();
         }
         self.sync_plugin_caches(cx);
+        self.preserve_main_scroll_for_layout_change(cx);
     }
 
     fn refresh_plugin_audit(&mut self) {
@@ -2955,6 +3103,8 @@ impl TuneUnsealApp {
         }
         self.plugin_action_running = true;
         self.plugin_action_result = None;
+        self.plugin_output_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
         self.set_status(StatusMessage::info(format!(
             "正在运行插件操作：{}",
             action.label
@@ -3082,6 +3232,7 @@ impl TuneUnsealApp {
         }
         self.online_search_id = self.online_search_id.wrapping_add(1);
         let search_id = self.online_search_id;
+        self.reset_main_scroll_to_top(Some(ScrollMemoryKey::OnlineSearch));
         self.online_searching = true;
         self.online_search_query = query.clone();
         self.online_search_sources = sources.clone();
@@ -3138,6 +3289,7 @@ impl TuneUnsealApp {
 
     pub fn toggle_online_show_hidden(&mut self, cx: &mut Context<Self>) {
         self.online_show_hidden = !self.online_show_hidden;
+        self.preserve_main_scroll_for_layout_change(cx);
         cx.notify();
     }
 
@@ -3157,6 +3309,7 @@ impl TuneUnsealApp {
         self.online_filter_input
             .update(cx, |input, cx| input.clear(window, cx));
         self.online_filter_text.clear();
+        self.preserve_main_scroll_for_layout_change(cx);
         cx.notify();
     }
 
@@ -3669,6 +3822,19 @@ impl TuneUnsealApp {
                 self.playlists.clear();
                 self.favorites.clear();
                 self.history.clear();
+                self.scroll_memory.clear();
+                self.pending_scroll_restore = None;
+                self.main_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                self.main_uniform_scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(gpui::point(px(0.), px(0.)));
+                self.queue_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                self.sidebar_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                self.modal_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                self.plugin_output_scroll
+                    .set_offset(gpui::point(px(0.), px(0.)));
                 self.lyric_offsets.clear();
                 self.queue_items.clear();
                 self.update_state = UpdateUiState::Idle;
@@ -3822,11 +3988,15 @@ impl TuneUnsealApp {
             if !self.last_search_text.trim().is_empty() && self.view != View::Search {
                 self.set_view_internal(View::Search);
             }
+            // A new keyword / cleared keyword always starts the Search page at
+            // the top and discards the previous query's saved offset.
+            self.reset_main_scroll_to_top(Some(ScrollMemoryKey::Search));
             changed = true;
         }
         let online_filter = self.online_filter_input.read(cx).text();
         if online_filter != self.online_filter_text {
             self.online_filter_text = online_filter;
+            self.preserve_main_scroll_for_layout_change(cx);
             changed = true;
         }
 
@@ -3838,6 +4008,19 @@ impl TuneUnsealApp {
             }
         }
 
+        if self.modal != self.last_modal_state {
+            if self.modal.is_some() {
+                self.modal_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            }
+            self.last_modal_state = self.modal.clone();
+            changed = true;
+        }
+        if self.apply_pending_scroll_restore(cx) {
+            changed = true;
+        }
+        if self.tick_scrollbars(cx) {
+            changed = true;
+        }
         if changed {
             cx.notify();
         }
@@ -4019,13 +4202,20 @@ impl TuneUnsealApp {
                     )));
                 }
                 if !report.tracks.is_empty() {
+                    let already_on_library = self.view == View::Library;
                     self.set_view_internal(View::Library);
+                    if already_on_library {
+                        self.preserve_main_scroll_for_layout_change(cx);
+                    }
+                } else {
+                    self.preserve_main_scroll_for_layout_change(cx);
                 }
             }
             AppEvent::RescanFinished { library: updated, report } => {
                 self.scanning = false;
                 self.library = updated;
                 let _ = self.store.save_library(&self.library);
+                self.preserve_main_scroll_for_layout_change(cx);
                 if report.errors.is_empty() {
                     self.set_status(StatusMessage::success(format!(
                         "曲库已刷新，共 {} 首歌曲",
@@ -4054,6 +4244,7 @@ impl TuneUnsealApp {
                 }
                 library::merge_tracks(&mut self.library.tracks, &tracks);
                 let _ = self.store.save_library(&self.library);
+                self.preserve_main_scroll_for_layout_change(cx);
                 let imported = tracks.len();
                 if imported == 0 {
                     self.set_status(StatusMessage::info(format!(
@@ -4193,6 +4384,7 @@ impl TuneUnsealApp {
                     }
                     None => self.online_preview.extend(rows),
                 }
+                self.preserve_main_scroll_for_layout_change(cx);
             }
             AppEvent::OnlineSearchDone { search_id, result } => {
                 if search_id != self.online_search_id {
@@ -4203,6 +4395,7 @@ impl TuneUnsealApp {
                 self.online_results = result.tracks;
                 self.online_errors = result.errors;
                 self.prune_online_focus_handles();
+                self.preserve_main_scroll_for_layout_change(cx);
             }
             AppEvent::OnlineAudioReady {
                 search_id,
@@ -4603,6 +4796,8 @@ impl Render for TuneUnsealApp {
                 let paths = paths.paths().to_vec();
                 this.handle_paths_drop(paths, cx);
             }));
+        // Register window-level capture listeners before any content paints.
+        root = root.child(self.scroll_event_bridge(cx));
         match mode {
             UiMode::Mini => {
                 root = root.child(self.render_mini_player(window, cx));
@@ -4655,6 +4850,13 @@ impl Render for TuneUnsealApp {
         }
         if let Some(handles) = self.render_resize_handles(client_decorations) {
             root = root.child(handles);
+        }
+        if self.rendered_modal != self.modal {
+            if self.modal.is_some() {
+                self.modal_scroll
+                    .set_offset(gpui::point(px(0.), px(0.)));
+            }
+            self.rendered_modal = self.modal.clone();
         }
         if let Some(modal) = self.modal.clone() {
             root = root.child(self.render_modal(modal, cx));

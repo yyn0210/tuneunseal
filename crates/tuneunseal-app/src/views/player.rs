@@ -3,12 +3,12 @@
 use crate::app::TuneUnsealApp;
 use crate::state::*;
 use crate::theme::*;
-use crate::views::chrome::{empty_state, placeholder_cover};
+use crate::views::chrome::{placeholder_cover, scroll_empty_state};
 use crate::widgets::{icon, icon_button};
 use gpui::{
     canvas, div, point, prelude::*, px, quad, size, transparent_black, AnyElement, Bounds,
-    Context, Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Rgba, Stateful,
-    Window,
+    Context, Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Rgba,
+    ScrollEvent, Stateful, Window,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -432,6 +432,7 @@ impl TuneUnsealApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            this.slider_dragging = true;
                             if let Some(bounds) = cell_down.get() {
                                 this.seek_ratio(ratio_from_x(event.position.x, bounds));
                                 cx.notify();
@@ -486,6 +487,7 @@ impl TuneUnsealApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    this.slider_dragging = true;
                     if let Some(bounds) = vol_down.get() {
                         this.set_volume(ratio_from_x(event.position.x, bounds));
                         cx.notify();
@@ -788,6 +790,7 @@ impl TuneUnsealApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            this.slider_dragging = true;
                             if let Some(bounds) = cell_down.get() {
                                 this.seek_ratio(ratio_from_x(event.position.x, bounds));
                                 cx.notify();
@@ -862,6 +865,7 @@ impl TuneUnsealApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    this.slider_dragging = true;
                     if let Some(bounds) = vol_down.get() {
                         this.set_volume(ratio_from_x(event.position.x, bounds));
                         cx.notify();
@@ -1051,7 +1055,20 @@ impl TuneUnsealApp {
     fn render_queue_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors();
         if self.queue_items.is_empty() {
-            return empty_state("queue", "播放队列为空", "从曲库选择歌曲开始播放", &colors)
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .px(px(12.))
+                .pt(px(EMPTY_STATE_TOP_GAP))
+                .child(scroll_empty_state(
+                    "queue",
+                    "播放队列为空",
+                    "从曲库选择歌曲开始播放",
+                    &colors,
+                ))
                 .into_any_element();
         }
         let current_index = self.snapshot.queue_index;
@@ -1087,7 +1104,15 @@ impl TuneUnsealApp {
             .gap(px(2.))
             .flex_1()
             .min_h(px(0.))
-            .overflow_y_scroll();
+            .min_w(px(0.))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .pr(px(12.))
+            .scrollbar_width(px(0.))
+            .track_scroll(&self.queue_scroll)
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                this.on_local_scroll(ScrollRegion::Queue, event, window, cx);
+            }));
         for (index, item) in self.queue_items.iter().enumerate() {
             let active = current_index == Some(index);
             let artist = if item.artist.is_empty() {
@@ -1167,14 +1192,31 @@ impl TuneUnsealApp {
                 );
             list = list.child(row);
         }
+        let mut list_wrap = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .child(list);
+        if let Some(bar) = self.scrollbar_overlay_for(
+            ScrollRegion::Queue,
+            "queue-scrollbar",
+            &colors,
+            cx,
+        ) {
+            list_wrap = list_wrap.child(bar);
+        }
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
             .flex_1()
             .min_h(px(0.))
+            .min_w(px(0.))
             .child(header_row)
-            .child(list)
+            .child(list_wrap)
             .into_any_element()
     }
 
@@ -1189,12 +1231,38 @@ impl TuneUnsealApp {
                 .and_then(|t| t.lyrics.clone())
         });
         let Some(text) = lyrics_text else {
-            return empty_state("lyrics", "暂无歌词", "当前歌曲没有可显示的歌词", &colors)
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .px(px(12.))
+                .pt(px(EMPTY_STATE_TOP_GAP))
+                .child(scroll_empty_state(
+                    "lyrics",
+                    "暂无歌词",
+                    "当前歌曲没有可显示的歌词",
+                    &colors,
+                ))
                 .into_any_element();
         };
         let parsed = tuneunseal_core::lyrics::Lyrics::parse(&text);
         if parsed.is_empty() {
-            return empty_state("lyrics", "暂无歌词", "歌词不含时间标签或为空", &colors)
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .px(px(12.))
+                .pt(px(EMPTY_STATE_TOP_GAP))
+                .child(scroll_empty_state(
+                    "lyrics",
+                    "暂无歌词",
+                    "歌词不含时间标签或为空",
+                    &colors,
+                ))
                 .into_any_element();
         }
         let position_ms = self.snapshot.position.as_millis() as u64;
@@ -1256,8 +1324,15 @@ impl TuneUnsealApp {
             .gap(px(6.))
             .flex_1()
             .min_h(px(0.))
+            .min_w(px(0.))
             .overflow_y_scroll()
-            .track_scroll(&self.lyrics_scroll);
+            .restrict_scroll_to_axis()
+            .pr(px(12.))
+            .scrollbar_width(px(0.))
+            .track_scroll(&self.lyrics_scroll)
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                this.on_local_scroll(ScrollRegion::Lyrics, event, window, cx);
+            }));
         for (index, line) in parsed.lines.iter().enumerate() {
             let is_active = active == Some(index);
             let timestamp_ms = line.timestamp_ms;
@@ -1283,14 +1358,31 @@ impl TuneUnsealApp {
                     })),
             );
         }
+        let mut list_wrap = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .child(list);
+        if let Some(bar) = self.scrollbar_overlay_for(
+            ScrollRegion::Lyrics,
+            "lyrics-scrollbar",
+            &colors,
+            cx,
+        ) {
+            list_wrap = list_wrap.child(bar);
+        }
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
             .flex_1()
             .min_h(px(0.))
+            .min_w(px(0.))
             .child(controls)
-            .child(list)
+            .child(list_wrap)
             .into_any_element()
     }
 
